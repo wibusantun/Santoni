@@ -1,0 +1,43 @@
+name: OpenWrt Santoni
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu 22.04 + GCC 12 Toolchain + pmbootstrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev \
+            git wget curl cpio unzip zstd xz-utils python3 python3.11 gcc-12-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu device-tree-compiler mkbootimg android-sdk-libsparse-utils \
+            e2fsprogs kpartx qemu-user-static shellcheck
+          git clone --depth=1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git ~/pmbootstrap
+          printf '#!/bin/sh\nexec python3.11 "$HOME/pmbootstrap/pmbootstrap.py" "$@"\n' | sudo tee /usr/local/bin/pmbootstrap >/dev/null
+          sudo chmod +x /usr/local/bin/pmbootstrap
+          aarch64-linux-gnu-gcc-12 --version
+
+      - name: Validate & Run Santoni Build
+        run: |
+          chmod +x santoni.sh
+          shellcheck santoni.sh
+          ./santoni.sh
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-santoni
+          path: ~/santoni/release/*
+          retention-days: 14
