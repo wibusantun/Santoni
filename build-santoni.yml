@@ -1,0 +1,40 @@
+name: Build OpenWrt ARM64 Mainline (Xiaomi Redmi 4X / santoni)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'build-santoni.sh'
+      - '.github/workflows/build-santoni.yml'
+
+jobs:
+  build-santoni:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Free Up Disk Space on Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Run Santoni OpenWrt Build Script
+        run: |
+          chmod +x ./build-santoni.sh
+          ./build-santoni.sh
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: santoni-openwrt-release
+          path: |
+            santoni-build/out/lk2nd-santoni.img
+            santoni-build/out/xiaomi-santoni-userdata-openwrt.img
+            santoni-build/out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
