@@ -3,7 +3,7 @@
 # build-santoni.sh — Xiaomi Redmi 4X (xiaomi-santoni / MSM8940) Hybrid Builder
 # Target Board  : xiaomi-santoni (Qualcomm Snapdragon 435 / MSM8940)
 # Kernel Target : msm89x7/7.1.3 (fallback msm89x7/7.0.9)
-# Profile       : Headless + Cool Cap 960MHz + USB OTG/NCM + IPA2-Lite (Built-In)
+# Profile       : Headless + Cool Cap 768MHz + Bypass Charging + WFI + NO_HZ_IDLE
 # Output Files  : 1) out/lk2nd-santoni.img                    -> fastboot flash boot
 #                 2) out/xiaomi-santoni-userdata-openwrt.img  -> fastboot flash userdata
 # ==============================================================================
@@ -40,9 +40,8 @@ export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 JOBS="${JOBS:-$(nproc)}"
 
 # Plafon frekuensi router headless 24/7:
-# OPP c0 (cpu0..3): 768000 / 902400 / 998400 / 1094400 -> terkunci 902400 kHz
-# OPP c1 (cpu4..7): 960000 .. 1401600                   -> terkunci 960000 kHz
 COOL_MAX_KHZ="${COOL_MAX_KHZ:-768000}"
+CHG_LIMIT_UA="${CHG_LIMIT_UA:-500000}"
 WAN_APN="${WAN_APN:-internet}"
 WAN_IPTYPE="${WAN_IPTYPE:-ipv4}"
 WIFI_CHANNEL="${WIFI_CHANNEL:-1}"
@@ -290,97 +289,9 @@ fi
 log "[3/7] Mengonfigurasi .config kernel ${ACTUAL_FULL} khusus ${TARGET_BOARD}..."
 
 cd "${KERNEL_DIR}"
-git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/soc/qcom/ 2>/dev/null || true
+git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/soc/qcom/ drivers/cpuidle/cpuidle-psci.c drivers/power/supply/qcom-smbchg.c 2>/dev/null || true
 
-# Patch idempotent cpuidle-psci.c: skip CPU tanpa idle-states (-ENODEV)
-# agar cluster cepat (cpu0,5,6,7) tetap dapat cpuidle meski cpu1..4 tanpa DT power-domains.
-python3 - << 'PYCPUIDLE'
-path = "drivers/cpuidle/cpuidle-psci.c"
-with open(path, "r", encoding="utf-8") as f:
-    src = f.read()
-
-if "Registered PSCI cpuidle on" in src:
-    print("OK: patch cpuidle-psci.c sudah terpasang (skip).")
-else:
-    old = (
-        "static int psci_cpuidle_probe(struct faux_device *fdev)\n"
-        "{\n"
-        "\tint cpu, ret;\n"
-        "\tstruct cpuidle_driver *drv;\n"
-        "\tstruct cpuidle_device *dev;\n"
-        "\n"
-        "\tfor_each_present_cpu(cpu) {\n"
-        "\t\tret = psci_idle_init_cpu(&fdev->dev, cpu);\n"
-        "\t\tif (ret)\n"
-        "\t\t\tgoto out_fail;\n"
-        "\t}\n"
-        "\n"
-        "\tpsci_idle_init_syscore();\n"
-        "\tpsci_idle_init_cpuhp();\n"
-        "\treturn 0;\n"
-        "\n"
-        "out_fail:\n"
-        "\twhile (--cpu >= 0) {\n"
-        "\t\tdev = per_cpu(cpuidle_devices, cpu);\n"
-        "\t\tdrv = cpuidle_get_cpu_driver(dev);\n"
-        "\t\tcpuidle_unregister(drv);\n"
-        "\t\tpsci_cpu_deinit_idle(cpu);\n"
-        "\t}\n"
-        "\n"
-        "\treturn ret;\n"
-        "}"
-    )
-    new = (
-        "static int psci_cpuidle_probe(struct faux_device *fdev)\n"
-        "{\n"
-        "\tint cpu, ret = 0, registered = 0;\n"
-        "\tstruct cpuidle_driver *drv;\n"
-        "\tstruct cpuidle_device *dev;\n"
-        "\n"
-        "\tfor_each_present_cpu(cpu) {\n"
-        "\t\tret = psci_idle_init_cpu(&fdev->dev, cpu);\n"
-        "\t\tif (ret == -ENODEV) {\n"
-        '\t\t\tpr_info("CPU %d has no PSCI idle states, skipping\\n", cpu);\n'
-        "\t\t\tcontinue;\n"
-        "\t\t}\n"
-        "\t\tif (ret) {\n"
-        '\t\t\tpr_err("CPU %d idle init failed: %d\\n", cpu, ret);\n'
-        "\t\t\tgoto out_fail;\n"
-        "\t\t}\n"
-        "\t\tregistered++;\n"
-        "\t}\n"
-        "\n"
-        "\tif (!registered)\n"
-        "\t\treturn -ENODEV;\n"
-        "\n"
-        '\tpr_info("Registered PSCI cpuidle on %d CPUs\\n", registered);\n'
-        "\tpsci_idle_init_syscore();\n"
-        "\tpsci_idle_init_cpuhp();\n"
-        "\treturn 0;\n"
-        "\n"
-        "out_fail:\n"
-        "\twhile (--cpu >= 0) {\n"
-        "\t\tdev = per_cpu(cpuidle_devices, cpu);\n"
-        "\t\tif (!dev)\n"
-        "\t\t\tcontinue;\n"
-        "\t\tdrv = cpuidle_get_cpu_driver(dev);\n"
-        "\t\tif (!drv)\n"
-        "\t\t\tcontinue;\n"
-        "\t\tcpuidle_unregister(drv);\n"
-        "\t\tpsci_cpu_deinit_idle(cpu);\n"
-        "\t}\n"
-        "\n"
-        "\treturn ret;\n"
-        "}"
-    )
-    cnt = src.count(old)
-    if cnt != 1:
-        raise SystemExit(f"ERROR: anchor cpuidle-psci.c ketemu {cnt} kali (wajib 1).")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(src.replace(old, new, 1))
-    print("OK: patch cpuidle-psci.c diterapkan.")
-PYCPUIDLE
-
+# Tanpa patch C cpuidle-psci.c & tanpa patch DTS usb-detect: murni upstream (WFI, qcom-smbchg=y).
 
 # MSM8940 tidak memiliki BAM-DMUX; wajib pakai drivers/net/ipa2-lite (CONFIG_QCOM_IPA2_LITE)
 if [ -d "drivers/net/ipa2-lite" ] && grep -q "^config QCOM_IPA2_LITE$" drivers/net/ipa2-lite/Kconfig 2>/dev/null; then
@@ -468,22 +379,28 @@ ${SC} --enable CONFIG_CRYPTO_HW
 ${SC} --module CONFIG_CRYPTO_DEV_QCOM_RNG
 ${SC} --enable CONFIG_INPUT_EVDEV
 
-# --- 3C. Pendinginan & Manajemen Daya: PSCI Legacy Idle (OSI Domain Mati), Schedutil, Thermal ---
-# Catatan: cpu0..3 tanpa power-domains/idle-states di DTS; cpu4..7 memakai domain-idle-states.
-# CONFIG_ARM_PSCI_CPUIDLE_DOMAIN dimatikan untuk boot perdana agar aman terhadap TrustZone Redmi 4X.
+# --- 3C. Pendinginan & Manajemen Daya: WFI (cpuidle: none), NO_HZ_IDLE, HZ_300, Conservative, Thermal ---
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS_OF
 ${SC} --enable CONFIG_CPU_IDLE
 ${SC} --enable CONFIG_CPU_IDLE_MULTIPLE_DRIVERS
 ${SC} --enable CONFIG_CPU_IDLE_GOV_MENU
 ${SC} --enable CONFIG_CPU_IDLE_GOV_TEO
-${SC} --enable CONFIG_ARM_PSCI_CPUIDLE
-${SC} --enable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
+${SC} --disable CONFIG_ARM_PSCI_CPUIDLE
+${SC} --disable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
 ${SC} --enable CONFIG_DT_IDLE_STATES
 ${SC} --enable CONFIG_DT_IDLE_GENPD
 ${SC} --enable CONFIG_WQ_POWER_EFFICIENT_DEFAULT
+${SC} --disable CONFIG_HZ_PERIODIC
+${SC} --disable CONFIG_NO_HZ_FULL
+${SC} --enable CONFIG_NO_HZ_IDLE
+${SC} --disable CONFIG_HZ_100
+${SC} --disable CONFIG_HZ_250
+${SC} --disable CONFIG_HZ_1000
+${SC} --enable CONFIG_HZ_300
 ${SC} --enable CONFIG_CPU_FREQ
-${SC} --enable CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+${SC} --disable CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+${SC} --enable CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE
 ${SC} --enable CONFIG_CPU_FREQ_GOV_SCHEDUTIL
 ${SC} --enable CONFIG_CPU_FREQ_GOV_CONSERVATIVE
 ${SC} --enable CONFIG_CPU_FREQ_GOV_POWERSAVE
@@ -505,7 +422,7 @@ ${SC} --enable CONFIG_INTERCONNECT
 ${SC} --enable CONFIG_INTERCONNECT_QCOM
 ${SC} --enable CONFIG_INTERCONNECT_QCOM_MSM8937
 ${SC} --enable CONFIG_INTERCONNECT_QCOM_SMD_RPM
-${SC} --module CONFIG_QCOM_ICC_BWMON
+${SC} --disable CONFIG_QCOM_ICC_BWMON
 ${SC} --enable CONFIG_PM_DEVFREQ
 ${SC} --enable CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND
 
@@ -543,15 +460,10 @@ ${SC} --enable CONFIG_QCOM_SPMI_VADC
 ${SC} --enable CONFIG_POWER_SUPPLY
 ${SC} --enable CONFIG_EXTCON
 ${SC} --enable CONFIG_EXTCON_QCOM_SPMI_MISC
-# qcom-smbchg menjadi penyedia extcon untuk &usb (santoni.dts:533) -> built-in (=y)
+# qcom-smbchg=y dipertahankan (OTG + bypass charging PMI8950, nol patch DTS); SMB2 & FG dimatikan
 ${SC} --enable CONFIG_CHARGER_QCOM_SMBCHG
-${SC} --module CONFIG_CHARGER_QCOM_SMB2
-# Deteksi otomatis simbol Kconfig untuk pmi8994_fg.c (qcom,pmi8996-fg di pmi8950.dtsi)
-FG_SYM="$(awk -F'[()]' '/pmi8994_fg\.o/ && /CONFIG_/ {print $2; exit}' drivers/power/supply/Makefile 2>/dev/null || true)"
-if [ -n "${FG_SYM}" ]; then
-    log "Audit PMIC: Mengaktifkan ${FG_SYM} (=m) untuk pmi8994_fg.c (qcom,pmi8996-fg)."
-    ${SC} --module "${FG_SYM}"
-fi
+${SC} --disable CONFIG_CHARGER_QCOM_SMB2
+${SC} --disable CONFIG_BATTERY_PMI8994_FG
 ${SC} --enable CONFIG_POWER_RESET_QCOM_PON
 ${SC} --enable CONFIG_QCOM_WDT
 ${SC} --enable CONFIG_PM8916_WATCHDOG
@@ -616,7 +528,6 @@ ${SC} --disable CONFIG_QCOM_IPA
 ${SC} --disable CONFIG_QCOM_BAM_DMUX
 
 # --- 3H. OpenWrt Networking, Bridge, nftables (firewall4), BBR, & SQM ---
-# Catatan 7.1.3: CONFIG_NFT_COUNTER, CONFIG_NFT_OBJREF, & CONFIG_DEFAULT_BBR sudah tidak ada.
 ${SC} --enable CONFIG_NETDEVICES
 ${SC} --enable CONFIG_TUN
 ${SC} --enable CONFIG_BRIDGE
@@ -663,13 +574,14 @@ ${SC} --module CONFIG_WIREGUARD
 
 make ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" olddefconfig
 
-# --- Validasi Diagnostik Menyeluruh (kumpulkan SEMUA error dalam 1 kali run) ---
+# --- Validasi Diagnostik Menyeluruh ---
 check_cfg_fail=0
 req_y=(
     CONFIG_BLK_DEV_DM
     CONFIG_MMC_SDHCI_MSM
-    CONFIG_ARM_PSCI_CPUIDLE
-    CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
+    CONFIG_NO_HZ_IDLE
+    CONFIG_HZ_300
+    CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE
     CONFIG_QCOM_RPMPD
     CONFIG_QCOM_SMEM
     CONFIG_RPMSG
@@ -710,8 +622,7 @@ for sym in "${req_y[@]}"; do
     fi
 done
 
-req_ym=(CONFIG_CRYPTO_DEV_QCOM_RNG CONFIG_QCOM_ICC_BWMON)
-[ -n "${FG_SYM}" ] && req_ym+=("${FG_SYM}")
+req_ym=(CONFIG_CRYPTO_DEV_QCOM_RNG)
 for sym in "${req_ym[@]}"; do
     if ! grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^(# )?${sym}( |=)" .config | head -n1 || true)"
@@ -720,7 +631,7 @@ for sym in "${req_ym[@]}"; do
     fi
 done
 
-for sym in CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
+for sym in CONFIG_ARM_PSCI_CPUIDLE CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_QCOM_ICC_BWMON CONFIG_CHARGER_QCOM_SMB2 CONFIG_BATTERY_PMI8994_FG CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
     if grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^${sym}=" .config | head -n1 || true)"
         warn "ASSERT GAGAL (wajib mati): ${sym} -> ${actual}"
@@ -741,9 +652,9 @@ fi
 log "OK: Seluruh validasi .config lulus."
 
 # ==============================================================================
-# [4/7] PATCH DTS HEADLESS SANTONI, 3 PATCH C, & COMPILE 7.1.3
+# [4/7] PATCH DTS HEADLESS SANTONI, PATCH BYPASS CHARGING qcom-smbchg, & COMPILE
 # ==============================================================================
-log "[4/7] Menyelaraskan DTS headless santoni (7.1.3), patch C, & mengompilasi..."
+log "[4/7] Menyelaraskan DTS headless santoni (7.1.3), bypass charging, & mengompilasi..."
 
 python3 << 'PYEOF'
 import os
@@ -778,9 +689,7 @@ def can_compile_dts(dts_text):
     return dtc.returncode == 0
 
 
-# 1. Patch DTS Headless Santoni:
-# msm8940.dtsi & santoni.dts di 7.1.3 sudah menghapus &bam_dmux serta mengaktifkan &ipa, &modem, &usb (otg).
-# Di sini cukup mematikan hardware non-router.
+# 1. Patch DTS Headless Santoni
 if not os.path.exists(board_dts):
     print(f"ERROR: DTS tidak ditemukan -> {board_dts}", file=sys.stderr)
     sys.exit(1)
@@ -829,7 +738,23 @@ if "/* santoni-headless-override */" not in src:
 else:
     print("INFO: DTS headless sudah terpasang.")
 
-# 2. Patch wcn36xx AP multicast (cegah crash firmware WCN3620 pada mode AP bridge)
+# 2. Patch bypass charging minimal di qcom-smbchg.c:
+#    Saat probe(), ubah smbchg_charging_enable(chip, true) -> false agar baterai tidak
+#    terus dicas 24/7 (power path USBIN tetap aktif untuk menyalakan board).
+smbchg_c = "drivers/power/supply/qcom-smbchg.c"
+if os.path.exists(smbchg_c):
+    s_src = open(smbchg_c).read()
+    old_chg = "ret = smbchg_charging_enable(chip, true);"
+    new_chg = "ret = smbchg_charging_enable(chip, false);"
+    if new_chg in s_src and old_chg not in s_src:
+        print("INFO: Patch bypass charging qcom-smbchg.c sudah terpasang.")
+    elif s_src.count(old_chg) == 1:
+        open(smbchg_c, "w").write(s_src.replace(old_chg, new_chg, 1))
+        print("OK: Patch bypass charging diterapkan -> smbchg_charging_enable(chip, false) di qcom-smbchg.c")
+    else:
+        print(f"WARN: anchor bypass charging ketemu {s_src.count(old_chg)}x di {smbchg_c}, dilewati.", file=sys.stderr)
+
+# 3. Patch wcn36xx AP multicast (cegah crash firmware WCN3620 pada mode AP bridge)
 wcn_smd = "drivers/net/wireless/ath/wcn36xx/smd.c"
 if not os.path.exists(wcn_smd):
     print(f"ERROR: File tidak ditemukan -> {wcn_smd}", file=sys.stderr)
@@ -848,9 +773,7 @@ else:
     open(wcn_smd, "w").write(src)
     print("OK: Patch wcn36xx AP multicast diterapkan -> drivers/net/wireless/ath/wcn36xx/smd.c")
 
-# 3. Patch qcom_smd.c & smsm.c (fast-path legacy qcom,ipc bila DT tanpa "mboxes")
-# BUG FIX KRITIS: qcom_smd.c:1373 memeriksa PTR_ERR(edge->mbox_chan) != -ENOENT!
-# Mengembalikan -ENODEV justru membatalkan probe dan melewati fallback qcom,ipc.
+# 4. Patch qcom_smd.c & smsm.c (fast-path legacy qcom,ipc bila DT tanpa "mboxes")
 def detect_smsm_errno(text):
     m = re.search(r'smsm_parse_mbox\s*\([^)]*\)\s*;[\s\S]{0,300}', text)
     if m:
@@ -1426,14 +1349,11 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
     log "Audit modemmanager.sh: qmap_clean=$(grep -c 'qmapmux\*_\*' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true) (harap 3), mtu_guard=$(grep -c 'cat "/sys/class/net/\${wwan}/mtu"' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true)"
 fi
 
-# 6G. Daftar modul loadable (=m) valid — gunakan if/then agar aman dengan set -euo pipefail
+# 6G. Daftar modul loadable (=m) valid — tanpa icc-bwmon
 mkdir -p "${ROOTFS_DIR}/etc/modules.d"
 : > "${ROOTFS_DIR}/etc/modules.d/99-santoni"
 if grep -q "^CONFIG_CRYPTO_DEV_QCOM_RNG=m$" "${KERNEL_DIR}/.config"; then
     echo "qcom-rng" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
-fi
-if grep -q "^CONFIG_QCOM_ICC_BWMON=m$" "${KERNEL_DIR}/.config"; then
-    echo "icc-bwmon" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
 fi
 
 # 6H. Ekstraksi Firmware Read-Only khusus MSM8940 santoni (/etc/init.d/santoni-fw, START=10)
@@ -1546,10 +1466,11 @@ start_service() {
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/init.d/qcom-ipc"
 
-# 6J. One-Shot Profil Dingin CPU (Default 960MHz -> c0=902.4MHz, c1=960MHz + Schedutil)
+# 6J. One-Shot Profil Dingin CPU (Default 768MHz + Conservative) & Batas Arus USB qcom-smbchg
 mkdir -p "${ROOTFS_DIR}/usr/sbin" "${ROOTFS_DIR}/etc/default"
 cat << EOF > "${ROOTFS_DIR}/etc/default/santoni-guard"
 COOL_MAX_KHZ="${COOL_MAX_KHZ}"
+CHG_LIMIT_UA="${CHG_LIMIT_UA}"
 EOF
 
 cat << 'EOF' > "${ROOTFS_DIR}/usr/sbin/santoni-guardd"
@@ -1566,10 +1487,10 @@ done
 
 for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -f "${pol}/scaling_available_frequencies" ] || continue
-    if grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
-        echo "schedutil" > "${pol}/scaling_governor" 2>/dev/null || true
-    elif grep -qw conservative "${pol}/scaling_available_governors" 2>/dev/null; then
+    if grep -qw conservative "${pol}/scaling_available_governors" 2>/dev/null; then
         echo "conservative" > "${pol}/scaling_governor" 2>/dev/null || true
+    elif grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
+        echo "schedutil" > "${pol}/scaling_governor" 2>/dev/null || true
     fi
     COOL_MAX=$(tr ' ' '\n' < "${pol}/scaling_available_frequencies" | awk -v lim="${COOL_MAX_KHZ}" '$1 > 0 && $1 <= lim {m=$1} END {print m}')
     if [ -z "${COOL_MAX}" ]; then
@@ -1578,13 +1499,12 @@ for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -n "${COOL_MAX}" ] && [ -w "${pol}/scaling_max_freq" ] && echo "${COOL_MAX}" > "${pol}/scaling_max_freq" 2>/dev/null || true
 done
 
-# Batasi arus input/cas qcom-smbchg (500 mA default) agar PMIC pmi8950 tidak panas 24/7
+# Atribut writable aktual qcom-smbchg di 7.1.3: input_current_limit, constant_charge_current, online
+# (Bypass charging utama sudah dimatikan di kernel probe via smbchg_charging_enable(chip, false))
 for ps in /sys/class/power_supply/*; do
     [ -d "${ps}" ] || continue
     [ -w "${ps}/input_current_limit" ] && echo "${CHG_LIMIT_UA}" > "${ps}/input_current_limit" 2>/dev/null || true
-    [ -w "${ps}/constant_charge_current" ] && echo "${CHG_LIMIT_UA}" > "${ps}/constant_charge_current" 2>/dev/null || true
-    [ -w "${ps}/charging_enabled" ] && echo 0 > "${ps}/charging_enabled" 2>/dev/null || true
-    [ -w "${ps}/input_suspend" ] && echo 0 > "${ps}/input_suspend" 2>/dev/null || true
+    [ -w "${ps}/constant_charge_current" ] && echo 0 > "${ps}/constant_charge_current" 2>/dev/null || true
 done
 EOF
 chmod 0755 "${ROOTFS_DIR}/usr/sbin/santoni-guardd"
