@@ -292,6 +292,96 @@ log "[3/7] Mengonfigurasi .config kernel ${ACTUAL_FULL} khusus ${TARGET_BOARD}..
 cd "${KERNEL_DIR}"
 git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/soc/qcom/ 2>/dev/null || true
 
+# Patch idempotent cpuidle-psci.c: skip CPU tanpa idle-states (-ENODEV)
+# agar cluster cepat (cpu0,5,6,7) tetap dapat cpuidle meski cpu1..4 tanpa DT power-domains.
+python3 - << 'PYCPUIDLE'
+path = "drivers/cpuidle/cpuidle-psci.c"
+with open(path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+if "Registered PSCI cpuidle on" in src:
+    print("OK: patch cpuidle-psci.c sudah terpasang (skip).")
+else:
+    old = (
+        "static int psci_cpuidle_probe(struct faux_device *fdev)\n"
+        "{\n"
+        "\tint cpu, ret;\n"
+        "\tstruct cpuidle_driver *drv;\n"
+        "\tstruct cpuidle_device *dev;\n"
+        "\n"
+        "\tfor_each_present_cpu(cpu) {\n"
+        "\t\tret = psci_idle_init_cpu(&fdev->dev, cpu);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto out_fail;\n"
+        "\t}\n"
+        "\n"
+        "\tpsci_idle_init_syscore();\n"
+        "\tpsci_idle_init_cpuhp();\n"
+        "\treturn 0;\n"
+        "\n"
+        "out_fail:\n"
+        "\twhile (--cpu >= 0) {\n"
+        "\t\tdev = per_cpu(cpuidle_devices, cpu);\n"
+        "\t\tdrv = cpuidle_get_cpu_driver(dev);\n"
+        "\t\tcpuidle_unregister(drv);\n"
+        "\t\tpsci_cpu_deinit_idle(cpu);\n"
+        "\t}\n"
+        "\n"
+        "\treturn ret;\n"
+        "}"
+    )
+    new = (
+        "static int psci_cpuidle_probe(struct faux_device *fdev)\n"
+        "{\n"
+        "\tint cpu, ret = 0, registered = 0;\n"
+        "\tstruct cpuidle_driver *drv;\n"
+        "\tstruct cpuidle_device *dev;\n"
+        "\n"
+        "\tfor_each_present_cpu(cpu) {\n"
+        "\t\tret = psci_idle_init_cpu(&fdev->dev, cpu);\n"
+        "\t\tif (ret == -ENODEV) {\n"
+        '\t\t\tpr_info("CPU %d has no PSCI idle states, skipping\\n", cpu);\n'
+        "\t\t\tcontinue;\n"
+        "\t\t}\n"
+        "\t\tif (ret) {\n"
+        '\t\t\tpr_err("CPU %d idle init failed: %d\\n", cpu, ret);\n'
+        "\t\t\tgoto out_fail;\n"
+        "\t\t}\n"
+        "\t\tregistered++;\n"
+        "\t}\n"
+        "\n"
+        "\tif (!registered)\n"
+        "\t\treturn -ENODEV;\n"
+        "\n"
+        '\tpr_info("Registered PSCI cpuidle on %d CPUs\\n", registered);\n'
+        "\tpsci_idle_init_syscore();\n"
+        "\tpsci_idle_init_cpuhp();\n"
+        "\treturn 0;\n"
+        "\n"
+        "out_fail:\n"
+        "\twhile (--cpu >= 0) {\n"
+        "\t\tdev = per_cpu(cpuidle_devices, cpu);\n"
+        "\t\tif (!dev)\n"
+        "\t\t\tcontinue;\n"
+        "\t\tdrv = cpuidle_get_cpu_driver(dev);\n"
+        "\t\tif (!drv)\n"
+        "\t\t\tcontinue;\n"
+        "\t\tcpuidle_unregister(drv);\n"
+        "\t\tpsci_cpu_deinit_idle(cpu);\n"
+        "\t}\n"
+        "\n"
+        "\treturn ret;\n"
+        "}"
+    )
+    cnt = src.count(old)
+    if cnt != 1:
+        raise SystemExit(f"ERROR: anchor cpuidle-psci.c ketemu {cnt} kali (wajib 1).")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src.replace(old, new, 1))
+    print("OK: patch cpuidle-psci.c diterapkan.")
+PYCPUIDLE
+
+
 # MSM8940 tidak memiliki BAM-DMUX; wajib pakai drivers/net/ipa2-lite (CONFIG_QCOM_IPA2_LITE)
 if [ -d "drivers/net/ipa2-lite" ] && grep -q "^config QCOM_IPA2_LITE$" drivers/net/ipa2-lite/Kconfig 2>/dev/null; then
     MODEM_DATA_MODE="ipa2_lite"
