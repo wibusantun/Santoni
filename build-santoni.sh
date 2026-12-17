@@ -768,9 +768,17 @@ def detect_smsm_errno(text):
             return "-ENODEV"
     return "-ENOENT"
 
+of_h = open("include/linux/of.h").read() if os.path.exists("include/linux/of.h") else ""
+if "of_property_present" in of_h:
+    smd_mbox_guard = 'of_property_present(node, "mboxes")'
+    smsm_mbox_guard = 'smsm->mbox_client.dev && of_property_present(smsm->mbox_client.dev->of_node, "mboxes")'
+else:
+    smd_mbox_guard = 'of_find_property(node, "mboxes", NULL)'
+    smsm_mbox_guard = 'smsm->mbox_client.dev && of_find_property(smsm->mbox_client.dev->of_node, "mboxes", NULL)'
+
 ipc_targets = [
-    ("drivers/rpmsg/qcom_smd.c", 'of_property_read_bool(node, "mboxes")', "-ENOENT"),
-    ("drivers/soc/qcom/smsm.c", 'smsm->mbox_client.dev && of_property_read_bool(smsm->mbox_client.dev->of_node, "mboxes")', None),
+    ("drivers/rpmsg/qcom_smd.c", smd_mbox_guard, "-ENOENT"),
+    ("drivers/soc/qcom/smsm.c", smsm_mbox_guard, None),
 ]
 for rel_path, guard, fixed_err in ipc_targets:
     if not os.path.exists(rel_path):
@@ -954,6 +962,24 @@ find "${MOD_STAGING}/lib/modules/${KERNELRELEASE}" \
 done
 rm -f "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/build" \
       "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/source"
+if [ -f "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin" ]; then
+    awk '
+    {
+        name = $0
+        sub(/^.*\//, "", name)
+        sub(/\.ko(\.[^.]+)?$/, "", name)
+        gsub(/_/, "-", name)
+        if (seen[name]++) {
+            printf "[WARN] Dedup modules.builtin (%s): %s (duplikat dari %s)\n", name, $0, first[name] > "/dev/stderr"
+            next
+        }
+        first[name] = $0
+        print
+    }' "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin" \
+        > "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin.tmp"
+    mv "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin.tmp" \
+       "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin"
+fi
 depmod -b "${MOD_STAGING}" "${KERNELRELEASE}"
 
 cat "${KERNEL_DIR}/arch/arm64/boot/Image.gz" "${RAW_DTB}" > "${WORK_DIR}/Image.gz-dtb"
@@ -1215,21 +1241,34 @@ if [ -f "${ROOTFS_DIR}/etc/init.d/boot" ] && ! grep -q "ulimit -n 32768" "${ROOT
     chmod 0755 "${ROOTFS_DIR}/etc/init.d/boot"
 fi
 
-# 6F. Patch Hotplug ModemManager OpenWrt 24.10 (Filter ACTION=move & wlan0/phy0) + modemmanager.sh
-for mm_mon in \
-    "${ROOTFS_DIR}/etc/hotplug.d/net/25-modemmanager" \
-    "${ROOTFS_DIR}/etc/hotplug.d/tty/25-modemmanager" \
-    "${ROOTFS_DIR}/usr/bin/ModemManager-monitor" \
-    "${ROOTFS_DIR}/usr/sbin/ModemManager-monitor"; do
-    if [ -f "${mm_mon}" ]; then
-        if ! grep -q 'ACTION.*move.*exit 0' "${mm_mon}"; then
-            sed -i '2i [ "${ACTION}" = "move" ] && exit 0' "${mm_mon}"
-        fi
-        if ! grep -q 'wlan0|phy0' "${mm_mon}"; then
-            sed -i '3i case "${INTERFACE}${DEVICENAME}" in wlan*|phy*|br-lan|usb0|lo) exit 0 ;; esac' "${mm_mon}"
-        fi
+# 6F. Patch Hotplug ModemManager OpenWrt 24.10 (Filter ACTION!=add/remove & non-modem netdev) + modemmanager.sh
+for mm_hp in \
+    "${ROOTFS_DIR}/etc/hotplug.d/net/25-modemmanager"* \
+    "${ROOTFS_DIR}/etc/hotplug.d/tty/25-modemmanager"* \
+    "${ROOTFS_DIR}/etc/hotplug.d/wwan/25-modemmanager"*; do
+    [ -f "${mm_hp}" ] || continue
+    if ! grep -qF 'add|remove' "${mm_hp}"; then
+        sed -i '2i case "${ACTION}" in add|remove) ;; *) exit 0 ;; esac' "${mm_hp}"
+    fi
+    if ! grep -qF 'wlan*|phy*' "${mm_hp}"; then
+        sed -i '3i case "${INTERFACE:-}${DEVICENAME:-}" in wlan*|phy*|br-lan|usb0|lo) exit 0 ;; esac' "${mm_hp}"
     fi
 done
+
+if [ -f "${ROOTFS_DIR}/usr/share/ModemManager/modemmanager.common" ]; then
+    python3 - "${ROOTFS_DIR}/usr/share/ModemManager/modemmanager.common" << 'PYMM'
+import re
+import sys
+
+p = sys.argv[1]
+out = []
+for line in open(p):
+    if not line.lstrip().startswith("#") and "usbmisc" in line and "2>" not in line:
+        line = re.sub(r'\bls\s+(?=[^\n;|]*usbmisc)', 'ls 2>/dev/null ', line)
+    out.append(line)
+open(p, "w").write("".join(out))
+PYMM
+fi
 
 for mm_bin in "${ROOTFS_DIR}/usr/bin/ModemManager-monitor" "${ROOTFS_DIR}/usr/sbin/ModemManager-monitor"; do
     if [ -f "${mm_bin}" ] && grep -q '\[ -n "\${sysfspath}" \] || {' "${mm_bin}" && ! grep -q 'sysfspath="\${device}"' "${mm_bin}"; then
@@ -1239,6 +1278,11 @@ done
 
 if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
     awk '
+    BEGIN {
+      clean_qmap = "for _qi in /sys/class/net/qmapmux*_*; do [ -e \"$_qi\" ] && /sbin/ip link del \"${_qi##*/}\" 2>/dev/null || true; done"
+    }
+    /^proto_modemmanager_teardown\(\)/ { in_td = 1 }
+    in_td && /^\}/ { in_td = 0 }
     {
       if ($0 ~ /proto_block_restart "\$\{interface\}"/ && (prev ~ /MM_3GPP_OPERATOR_REGISTRATION_FAILED/ || prev ~ /MM_CONNECT_FAILED/)) {
         print "\t\t\tsleep 8"
@@ -1246,8 +1290,19 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
         prev = $0
         next
       }
+      if ($0 ~ /\[ -n "\$\{mtu\}" \] && \/sbin\/ip link set dev "\$\{wwan\}" mtu "\$\{mtu\}"/) {
+        print "\tif [ -n \"${mtu}\" ]; then"
+        print "\t\t_cur_mtu=$(cat \"/sys/class/net/${wwan}/mtu\" 2>/dev/null || echo 0)"
+        print "\t\tif [ \"${_cur_mtu:-0}\" -eq 0 ] || [ \"${mtu}\" -le \"${_cur_mtu}\" ]; then"
+        print "\t\t\t/sbin/ip link set dev \"${wwan}\" mtu \"${mtu}\""
+        print "\t\tfi"
+        print "\tfi"
+        prev = $0
+        next
+      }
       if ($0 ~ /mmcli --modem="\$\{device\}" --timeout [0-9]+ --simple-connect=/) {
         print "\tfor _w in $(seq 1 15); do mmcli -m \"${device}\" -K 2>/dev/null | grep -Eq \"modem\\.generic\\.state[[:space:]]*:[[:space:]]*(registered|connected)\" && break; sleep 1; done"
+        print "\t" clean_qmap
       }
       if ($0 ~ /^[[:space:]]*mmcli --modem="\$\{device\}" --disable[[:space:]]*$/) {
         print "\t[ \"$(uci_get network \"${interface}\" disable_modem \"0\")\" = \"1\" ] && mmcli --modem=\"${device}\" --disable"
@@ -1261,11 +1316,23 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
       if ($0 ~ /beareriface=\$\(modemmanager_get_field "\$\{bearerstatus\}" "bearer\.status\.interface"\)/) {
         print "\tcase \"${beareriface}\" in *.*) _newiface=$(echo \"${beareriface}\" | tr \".\" \"_\"); ip link del \"${_newiface}\" 2>/dev/null || true; ip link set \"${beareriface}\" down 2>/dev/null; ip link set \"${beareriface}\" name \"${_newiface}\" 2>/dev/null && beareriface=\"${_newiface}\" ;; esac"
       }
+      if (in_td && $0 ~ /mmcli --modem="\$\{device\}" --simple-disconnect[[:space:]]*>\/dev\/null/) {
+        print "\t\t" clean_qmap
+      }
+      if (after_err) {
+        print "\t" clean_qmap
+        after_err = 0
+      }
+      if (in_td && $0 ~ /mmcli --modem="\$\{device\}" --simple-disconnect[[:space:]]*\|\|/) {
+        after_err = 1
+      }
       prev = $0
     }
     ' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" > "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh.new"
     mv "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh.new" "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh"
     chmod 0755 "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh"
+    sh -n "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || err "Sintaks modemmanager.sh rusak setelah patch!"
+    log "Audit modemmanager.sh: qmap_clean=$(grep -c 'qmapmux\*_\*' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true) (harap 3), mtu_guard=$(grep -c 'cat "/sys/class/net/\${wwan}/mtu"' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true)"
 fi
 
 # 6G. Daftar modul loadable (=m) valid — gunakan if/then agar aman dengan set -euo pipefail
@@ -1475,6 +1542,17 @@ start() {
         log "PERINGATAN: Node 7900000.ipa belum terlihat di sysfs!"
     fi
 
+    # Daftarkan rmnet_ipa0 ke events.cache secara sinkron sebelum S70modemmanager start
+    for _n in 1 2 3 4 5; do [ -e /sys/class/net/rmnet_ipa0 ] && break; sleep 1; done
+    if [ -e /sys/class/net/rmnet_ipa0 ] && [ -f /etc/hotplug.d/net/25-modemmanager-net ] && \
+       ! grep -q ",rmnet_ipa0," /var/run/modemmanager/events.cache 2>/dev/null; then
+        _ipa_dp=\$(readlink -f /sys/class/net/rmnet_ipa0 2>/dev/null)
+        _ipa_dp="\${_ipa_dp#/sys}"
+        [ -z "\$_ipa_dp" ] && _ipa_dp="/devices/platform/soc@0/7900000.ipa/net/rmnet_ipa0"
+        ACTION=add INTERFACE=rmnet_ipa0 DEVPATH="\$_ipa_dp" sh /etc/hotplug.d/net/25-modemmanager-net
+        log "rmnet_ipa0 didaftarkan ke events.cache (\${_ipa_dp})"
+    fi
+
     modprobe libcomposite 2>/dev/null || true
     mount -t configfs none /sys/kernel/config 2>/dev/null || true
     UDC_DEV=\$(ls /sys/class/udc | head -n1)
@@ -1590,6 +1668,7 @@ start() {
 }
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/init.d/santoni-hw"
+sh -n "${ROOTFS_DIR}/etc/init.d/santoni-hw" || err "Sintaks santoni-hw rusak!"
 
 mkdir -p "${ROOTFS_DIR}/etc/rc.d"
 ln -sf ../init.d/santoni-fw    "${ROOTFS_DIR}/etc/rc.d/S10santoni-fw"
