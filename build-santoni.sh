@@ -39,7 +39,9 @@ export ARCH="arm64"
 export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 JOBS="${JOBS:-$(nproc)}"
 
-# Plafon frekuensi router headless 24/7 (hindari panas berlebih) & jaringan
+# Plafon frekuensi router headless 24/7:
+# OPP c0 (cpu0..3): 768000 / 902400 / 998400 / 1094400 -> terkunci 902400 kHz
+# OPP c1 (cpu4..7): 960000 .. 1401600                   -> terkunci 960000 kHz
 COOL_MAX_KHZ="${COOL_MAX_KHZ:-960000}"
 WAN_APN="${WAN_APN:-internet}"
 WAN_IPTYPE="${WAN_IPTYPE:-ipv4}"
@@ -299,8 +301,10 @@ else
 fi
 
 if [ -s "${KERNEL_BASE_CFG}" ]; then
+    log "Memakai base config: ${KERNEL_BASE_CFG}"
     cp -f "${KERNEL_BASE_CFG}" .config
 elif [ ! -f ".config" ]; then
+    warn "Base config pmOS tidak tersedia; memakai arm64 defconfig sebagai dasar."
     make ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" defconfig
 fi
 
@@ -326,6 +330,7 @@ for headless_off in \
     CONFIG_ACCESSIBILITY \
     CONFIG_NFC \
     CONFIG_BT \
+    CONFIG_GNSS \
     CONFIG_INPUT_TOUCHSCREEN \
     CONFIG_INPUT_JOYSTICK \
     CONFIG_INPUT_TABLET \
@@ -334,8 +339,10 @@ for headless_off in \
     ${SC} --disable "${headless_off}" || true
 done
 
-# --- 3B. Core Platform MSM8940, SMD-RPM, CPR, RPMPD, & QCOM-RNG ---
+# --- 3B. Core Platform MSM8940, Mailbox, RPMSG, SMD-RPM, CPR, RPMPD, & QCOM-RNG ---
 ${SC} --enable CONFIG_ARCH_QCOM
+${SC} --enable CONFIG_ARM_PSCI_FW
+${SC} --enable CONFIG_MAILBOX
 ${SC} --enable CONFIG_PINCTRL_MSM
 ${SC} --enable CONFIG_PINCTRL_MSM8917
 ${SC} --enable CONFIG_COMMON_CLK_QCOM
@@ -344,6 +351,7 @@ ${SC} --enable CONFIG_QCOM_CLK_SMD_RPM
 ${SC} --enable CONFIG_QCOM_A53PLL
 ${SC} --enable CONFIG_QCOM_CLK_APCS_MSM8916
 ${SC} --enable CONFIG_QCOM_SMD_RPM
+${SC} --enable CONFIG_REGULATOR
 ${SC} --enable CONFIG_REGULATOR_QCOM_SMD_RPM
 ${SC} --enable CONFIG_QCOM_RPMPD
 ${SC} --enable CONFIG_QCOM_CPR
@@ -357,6 +365,7 @@ ${SC} --enable CONFIG_RPMSG
 ${SC} --enable CONFIG_RPMSG_CHAR
 ${SC} --enable CONFIG_RPMSG_CTRL
 ${SC} --enable CONFIG_RPMSG_QCOM_SMD
+${SC} --enable CONFIG_RPMSG_QCOM_GLINK
 ${SC} --enable CONFIG_RPMSG_QCOM_GLINK_SMEM
 ${SC} --enable CONFIG_RPMSG_QCOM_GLINK_RPM
 ${SC} --enable CONFIG_HW_RANDOM
@@ -370,6 +379,8 @@ ${SC} --module CONFIG_CRYPTO_DEV_QCOM_RNG
 ${SC} --enable CONFIG_INPUT_EVDEV
 
 # --- 3C. Pendinginan & Manajemen Daya: PSCI Legacy Idle (OSI Domain Mati), Schedutil, Thermal ---
+# Catatan: cpu0..3 tanpa power-domains/idle-states di DTS; cpu4..7 memakai domain-idle-states.
+# CONFIG_ARM_PSCI_CPUIDLE_DOMAIN dimatikan untuk boot perdana agar aman terhadap TrustZone Redmi 4X.
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS_OF
 ${SC} --enable CONFIG_CPU_IDLE
@@ -440,17 +451,17 @@ ${SC} --enable CONFIG_IIO
 ${SC} --enable CONFIG_QCOM_VADC_COMMON
 ${SC} --enable CONFIG_QCOM_SPMI_VADC
 ${SC} --enable CONFIG_POWER_SUPPLY
-for pmi_sym in CONFIG_CHARGER_QCOM_SMB2 CONFIG_CHARGER_QCOM_SMBCHG; do
-    grep -rq "^config ${pmi_sym#CONFIG_}$" drivers/power/supply/ 2>/dev/null && ${SC} --module "${pmi_sym}" || true
-done
-# Deteksi otomatis simbol Kconfig untuk pmi8994_fg.c (compatible: qcom,pmi8996-fg di pmi8950.dtsi)
-FG_SYM="$(awk -F'[()]' '/pmi8994_fg\.o/ && /CONFIG_/ {print $2; exit}' drivers/power/supply/Makefile 2>/dev/null || true)"
-if [ -n "${FG_SYM}" ]; then
-    log "Audit PMIC: Mengaktifkan ${FG_SYM} untuk pmi8994_fg.c (qcom,pmi8996-fg)."
-    ${SC} --module "${FG_SYM}"
-fi
 ${SC} --enable CONFIG_EXTCON
 ${SC} --enable CONFIG_EXTCON_QCOM_SPMI_MISC
+# qcom-smbchg menjadi penyedia extcon untuk &usb (santoni.dts:533) -> built-in (=y)
+${SC} --enable CONFIG_CHARGER_QCOM_SMBCHG
+${SC} --module CONFIG_CHARGER_QCOM_SMB2
+# Deteksi otomatis simbol Kconfig untuk pmi8994_fg.c (qcom,pmi8996-fg di pmi8950.dtsi)
+FG_SYM="$(awk -F'[()]' '/pmi8994_fg\.o/ && /CONFIG_/ {print $2; exit}' drivers/power/supply/Makefile 2>/dev/null || true)"
+if [ -n "${FG_SYM}" ]; then
+    log "Audit PMIC: Mengaktifkan ${FG_SYM} (=m) untuk pmi8994_fg.c (qcom,pmi8996-fg)."
+    ${SC} --module "${FG_SYM}"
+fi
 ${SC} --enable CONFIG_POWER_RESET_QCOM_PON
 ${SC} --enable CONFIG_QCOM_WDT
 ${SC} --enable CONFIG_PM8916_WATCHDOG
@@ -479,8 +490,9 @@ ${SC} --enable CONFIG_USB_NET_CDCETHER
 ${SC} --enable CONFIG_USB_NET_CDC_NCM
 
 # --- 3G. QRTR IPC, Remoteproc MPSS/WCNSS/ADSP, Wi-Fi WCN36xx, & IPA2-Lite (Built-In =y) ---
-# Semua driver modem & WCNSS dibuat built-in (=y) agar seragam dengan CONFIG_QCOM_Q6V5_COMMON
-# dan bebas race-condition urutan modprobe. CONFIG_QCOM_PD_MAPPER dimatikan agar tidak
+# Rantai dependensi tristate (RFKILL -> CFG80211 -> MAC80211, QCOM_WCNSS_CTRL, RPMSG,
+# RPMSG_QCOM_SMD/GLINK, QCOM_SYSMON) wajib =y agar WCN36XX/Q6V5 tidak diturunkan ke =m.
+# QCOM_AOSS_QMP dimatikan (MSM8940 memakai RPM). QCOM_PD_MAPPER dimatikan agar tidak
 # bentrok dengan daemon userspace /usr/bin/pd-mapper.
 ${SC} --enable CONFIG_QCOM_RMTFS_MEM
 ${SC} --enable CONFIG_QRTR
@@ -492,21 +504,30 @@ ${SC} --enable CONFIG_QCOM_Q6V5_COMMON
 ${SC} --enable CONFIG_QCOM_Q6V5_MSS
 ${SC} --enable CONFIG_QCOM_Q6V5_ADSP
 ${SC} --enable CONFIG_QCOM_WCNSS_PIL
+${SC} --enable CONFIG_QCOM_WCNSS_CTRL
 ${SC} --enable CONFIG_QCOM_SYSMON
 ${SC} --enable CONFIG_QCOM_PDR_MSG
 ${SC} --enable CONFIG_QCOM_MDT_LOADER
+${SC} --disable CONFIG_QCOM_AOSS_QMP
 ${SC} --disable CONFIG_QCOM_PD_MAPPER
 ${SC} --enable CONFIG_WWAN
 ${SC} --enable CONFIG_RPMSG_WWAN_CTRL
+${SC} --enable CONFIG_WIRELESS
+${SC} --enable CONFIG_WLAN
+${SC} --enable CONFIG_WLAN_VENDOR_ATH
+${SC} --enable CONFIG_RFKILL
 ${SC} --enable CONFIG_CFG80211
 ${SC} --enable CONFIG_MAC80211
 ${SC} --enable CONFIG_WCN36XX
 ${SC} --enable CONFIG_QCOM_IPA2_LITE
+${SC} --enable CONFIG_ETHERNET
+${SC} --enable CONFIG_NET_VENDOR_QUALCOMM
 ${SC} --enable CONFIG_RMNET
 ${SC} --disable CONFIG_QCOM_IPA
 ${SC} --disable CONFIG_QCOM_BAM_DMUX
 
 # --- 3H. OpenWrt Networking, Bridge, nftables (firewall4), BBR, & SQM ---
+# Catatan 7.1.3: CONFIG_NFT_COUNTER, CONFIG_NFT_OBJREF, & CONFIG_DEFAULT_BBR sudah tidak ada.
 ${SC} --enable CONFIG_NETDEVICES
 ${SC} --enable CONFIG_TUN
 ${SC} --enable CONFIG_BRIDGE
@@ -521,14 +542,12 @@ ${SC} --enable CONFIG_NF_TABLES_INET
 ${SC} --enable CONFIG_NF_TABLES_IPV4
 ${SC} --enable CONFIG_NF_TABLES_IPV6
 ${SC} --enable CONFIG_NFT_CT
-${SC} --enable CONFIG_NFT_COUNTER
 ${SC} --enable CONFIG_NFT_LOG
 ${SC} --enable CONFIG_NFT_LIMIT
 ${SC} --enable CONFIG_NFT_MASQ
 ${SC} --enable CONFIG_NFT_REDIR
 ${SC} --enable CONFIG_NFT_NAT
 ${SC} --enable CONFIG_NFT_TUNNEL
-${SC} --enable CONFIG_NFT_OBJREF
 ${SC} --enable CONFIG_NFT_QUOTA
 ${SC} --enable CONFIG_NFT_REJECT
 ${SC} --enable CONFIG_NFT_REJECT_INET
@@ -547,7 +566,6 @@ ${SC} --enable CONFIG_NF_FLOW_TABLE
 ${SC} --enable CONFIG_NF_FLOW_TABLE_INET
 ${SC} --enable CONFIG_TCP_CONG_ADVANCED
 ${SC} --enable CONFIG_TCP_CONG_BBR
-${SC} --enable CONFIG_DEFAULT_BBR
 ${SC} --set-str CONFIG_DEFAULT_TCP_CONG "bbr"
 ${SC} --enable CONFIG_NET_SCH_FQ
 ${SC} --enable CONFIG_NET_SCH_FQ_CODEL
@@ -556,26 +574,82 @@ ${SC} --module CONFIG_WIREGUARD
 
 make ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" olddefconfig
 
-grep -q "^CONFIG_BLK_DEV_DM=y" .config || err "CONFIG_BLK_DEV_DM=y tidak aktif!"
-grep -q "^CONFIG_MMC_SDHCI_MSM=y" .config || err "CONFIG_MMC_SDHCI_MSM=y tidak aktif!"
-grep -q "^CONFIG_ARM_PSCI_CPUIDLE=y" .config || err "CONFIG_ARM_PSCI_CPUIDLE=y tidak aktif!"
-! grep -q "^CONFIG_ARM_PSCI_CPUIDLE_DOMAIN=y" .config || err "CONFIG_ARM_PSCI_CPUIDLE_DOMAIN=y masih aktif (ditolak TrustZone Redmi 4X)!"
-grep -q "^CONFIG_QCOM_RPMPD=y" .config || err "CONFIG_QCOM_RPMPD=y tidak aktif!"
-grep -Eq "^CONFIG_CRYPTO_DEV_QCOM_RNG=(y|m)" .config || err "CONFIG_CRYPTO_DEV_QCOM_RNG tidak aktif!"
-grep -q "^CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y" .config || err "CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y tidak aktif!"
-grep -q "^CONFIG_THERMAL_HWMON=y" .config || err "CONFIG_THERMAL_HWMON=y tidak aktif!"
-grep -q "^CONFIG_USB_CHIPIDEA_HOST=y" .config || err "CONFIG_USB_CHIPIDEA_HOST=y tidak aktif!"
-grep -q "^CONFIG_USB_CHIPIDEA_UDC=y" .config || err "CONFIG_USB_CHIPIDEA_UDC=y tidak aktif!"
-grep -q "^CONFIG_QCOM_RPROC_COMMON=y" .config || err "CONFIG_QCOM_RPROC_COMMON=y tidak aktif!"
-grep -q "^CONFIG_QCOM_Q6V5_COMMON=y" .config || err "CONFIG_QCOM_Q6V5_COMMON=y tidak aktif!"
-grep -q "^CONFIG_QCOM_Q6V5_MSS=y" .config || err "CONFIG_QCOM_Q6V5_MSS=y tidak aktif!"
-grep -q "^CONFIG_QCOM_WCNSS_PIL=y" .config || err "CONFIG_QCOM_WCNSS_PIL=y tidak aktif!"
-grep -q "^CONFIG_QCOM_IPA2_LITE=y" .config || err "CONFIG_QCOM_IPA2_LITE=y tidak aktif!"
-grep -q "^CONFIG_WCN36XX=y" .config || err "CONFIG_WCN36XX=y tidak aktif!"
-grep -q "^CONFIG_RMNET=y" .config || err "CONFIG_RMNET=y tidak aktif!"
-! grep -Eq "^CONFIG_QCOM_IPA=(y|m)" .config || err "CONFIG_QCOM_IPA masih aktif (tidak mendukung MSM8940)!"
-! grep -Eq "^CONFIG_QCOM_BAM_DMUX=(y|m)" .config || err "CONFIG_QCOM_BAM_DMUX masih aktif (tidak ada di MSM8940)!"
-! grep -Eq "^CONFIG_QCOM_PD_MAPPER=(y|m)" .config || err "CONFIG_QCOM_PD_MAPPER masih aktif (bentrok dengan daemon userspace pd-mapper)!"
+# --- Validasi Diagnostik Menyeluruh (kumpulkan SEMUA error dalam 1 kali run) ---
+check_cfg_fail=0
+req_y=(
+    CONFIG_BLK_DEV_DM
+    CONFIG_MMC_SDHCI_MSM
+    CONFIG_ARM_PSCI_CPUIDLE
+    CONFIG_QCOM_RPMPD
+    CONFIG_QCOM_SMEM
+    CONFIG_RPMSG
+    CONFIG_RPMSG_QCOM_SMD
+    CONFIG_RPMSG_QCOM_GLINK_SMEM
+    CONFIG_RPMSG_QCOM_GLINK_RPM
+    CONFIG_QCOM_RMTFS_MEM
+    CONFIG_QRTR
+    CONFIG_QRTR_SMD
+    CONFIG_QRTR_TUN
+    CONFIG_WQ_POWER_EFFICIENT_DEFAULT
+    CONFIG_THERMAL_HWMON
+    CONFIG_USB_CHIPIDEA_HOST
+    CONFIG_USB_CHIPIDEA_UDC
+    CONFIG_CHARGER_QCOM_SMBCHG
+    CONFIG_QCOM_RPROC_COMMON
+    CONFIG_QCOM_Q6V5_COMMON
+    CONFIG_QCOM_Q6V5_MSS
+    CONFIG_QCOM_Q6V5_ADSP
+    CONFIG_QCOM_WCNSS_PIL
+    CONFIG_QCOM_WCNSS_CTRL
+    CONFIG_QCOM_SYSMON
+    CONFIG_QCOM_PDR_MSG
+    CONFIG_QCOM_MDT_LOADER
+    CONFIG_QCOM_IPA2_LITE
+    CONFIG_WWAN
+    CONFIG_RPMSG_WWAN_CTRL
+    CONFIG_CFG80211
+    CONFIG_MAC80211
+    CONFIG_WCN36XX
+    CONFIG_RMNET
+    CONFIG_TCP_CONG_BBR
+)
+for sym in "${req_y[@]}"; do
+    if ! grep -q "^${sym}=y$" .config; then
+        actual="$(grep -E "^(# )?${sym}( |=)" .config | head -n1 || true)"
+        warn "ASSERT GAGAL (wajib =y): ${sym} -> ${actual:-TIDAK ADA}"
+        check_cfg_fail=1
+    fi
+done
+
+req_ym=(CONFIG_CRYPTO_DEV_QCOM_RNG CONFIG_QCOM_ICC_BWMON)
+[ -n "${FG_SYM}" ] && req_ym+=("${FG_SYM}")
+for sym in "${req_ym[@]}"; do
+    if ! grep -Eq "^${sym}=(y|m)$" .config; then
+        actual="$(grep -E "^(# )?${sym}( |=)" .config | head -n1 || true)"
+        warn "ASSERT GAGAL (wajib =y/=m): ${sym} -> ${actual:-TIDAK ADA}"
+        check_cfg_fail=1
+    fi
+done
+
+for sym in CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
+    if grep -Eq "^${sym}=(y|m)$" .config; then
+        actual="$(grep -E "^${sym}=" .config | head -n1 || true)"
+        warn "ASSERT GAGAL (wajib mati): ${sym} -> ${actual}"
+        check_cfg_fail=1
+    fi
+done
+
+if ! grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' .config; then
+    actual="$(grep -E "^(# )?CONFIG_DEFAULT_TCP_CONG" .config | head -n1 || true)"
+    warn "Info TCP congestion default bukan bbr: ${actual:-TIDAK ADA} (sysctl masih bisa ganti ke bbr)"
+fi
+
+if [ "${check_cfg_fail}" -eq 1 ]; then
+    echo "=== DIAGNOSTIK RANTAI DEPENDENSI .CONFIG ==="
+    grep -E "^(# )?CONFIG_(ARM_PSCI|MAILBOX|WIRELESS|WLAN|WLAN_VENDOR_ATH|RFKILL|CFG80211|MAC80211|WCN36XX|QCOM_WCNSS|QCOM_SMEM|QCOM_AOSS_QMP|QCOM_SYSMON|QCOM_PDR_MSG|QCOM_MDT_LOADER|QCOM_PD_MAPPER|QCOM_RPROC_COMMON|QCOM_Q6V5|RPMSG|GNSS|WWAN|ETHERNET|NET_VENDOR_QUALCOMM|RMNET|QCOM_IPA|QCOM_BAM_DMUX|QCOM_RMTFS_MEM|QRTR|REGULATOR|EXTCON|CHARGER_QCOM_SMB|BATTERY_PMI8994_FG|CRYPTO_DEV_QCOM_RNG|QCOM_ICC_BWMON|TCP_CONG_BBR|DEFAULT_TCP_CONG)" .config || true
+    err "Validasi .config gagal — periksa daftar ASSERT GAGAL dan blok diagnostik di atas."
+fi
+log "OK: Seluruh validasi .config lulus."
 
 # ==============================================================================
 # [4/7] PATCH DTS HEADLESS SANTONI, 3 PATCH C, & COMPILE 7.1.3
@@ -686,11 +760,21 @@ else:
     print("OK: Patch wcn36xx AP multicast diterapkan -> drivers/net/wireless/ath/wcn36xx/smd.c")
 
 # 3. Patch qcom_smd.c & smsm.c (fast-path legacy qcom,ipc bila DT tanpa "mboxes")
+# BUG FIX KRITIS: qcom_smd.c:1373 memeriksa PTR_ERR(edge->mbox_chan) != -ENOENT!
+# Mengembalikan -ENODEV justru membatalkan probe dan melewati fallback qcom,ipc.
+def detect_smsm_errno(text):
+    m = re.search(r'smsm_parse_mbox\s*\([^)]*\)\s*;[\s\S]{0,300}', text)
+    if m:
+        snippet = m.group(0)
+        if "-ENODEV" in snippet and "-ENOENT" not in snippet:
+            return "-ENODEV"
+    return "-ENOENT"
+
 ipc_targets = [
-    ("drivers/rpmsg/qcom_smd.c", 'of_property_read_bool(node, "mboxes")'),
-    ("drivers/soc/qcom/smsm.c", 'smsm->mbox_client.dev && of_property_read_bool(smsm->mbox_client.dev->of_node, "mboxes")'),
+    ("drivers/rpmsg/qcom_smd.c", 'of_property_read_bool(node, "mboxes")', "-ENOENT"),
+    ("drivers/soc/qcom/smsm.c", 'smsm->mbox_client.dev && of_property_read_bool(smsm->mbox_client.dev->of_node, "mboxes")', None),
 ]
-for rel_path, guard in ipc_targets:
+for rel_path, guard, fixed_err in ipc_targets:
     if not os.path.exists(rel_path):
         print(f"ERROR: File tidak ditemukan -> {rel_path}", file=sys.stderr)
         sys.exit(1)
@@ -699,15 +783,16 @@ for rel_path, guard in ipc_targets:
     if guard in src:
         print(f"INFO: Patch legacy qcom,ipc sudah terpasang -> {rel_path}")
     elif re.search(pat, src):
+        err_code = fixed_err if fixed_err else detect_smsm_errno(src)
         repl = (
             rf'\1if ({guard})\n'
             r'\1\t\2mbox_request_channel(\3);\n'
             r'\1else\n'
-            r'\1\t\2ERR_PTR(-ENODEV);'
+            rf'\1\t\2ERR_PTR({err_code});'
         )
         src = re.sub(pat, repl, src, count=1)
         open(rel_path, "w").write(src)
-        print(f"OK: Patch legacy qcom,ipc diterapkan -> {rel_path}")
+        print(f"OK: Patch legacy qcom,ipc diterapkan ({err_code}) -> {rel_path}")
     else:
         print(f"ERROR: Pola mbox_request_channel tidak cocok -> {rel_path}", file=sys.stderr)
         sys.exit(1)
@@ -795,6 +880,11 @@ must_disable = [
     ("blsp1_i2c3", r"i2c@78b7000\s*\{"),
     ("aw2013_led", r"led-controller@45\s*\{"),
     ("venus", r"venus@1d00000\s*\{"),
+    ("pmi8950_flash", r"led-controller@d300\s*\{"),
+    ("pmi8950_haptics", r"haptics@c000\s*\{"),
+    ("sound", r"sound-card@c051000\s*\{"),
+    ("lpass_codec", r"codec@c0f0000\s*\{"),
+    ("wcd_codec", r"codec@f000\s*\{"),
 ]
 for name, pat in must_disable:
     if is_disabled(pat, txt) is not True:
@@ -1180,11 +1270,15 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
     chmod 0755 "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh"
 fi
 
-# 6G. Daftar modul loadable (=m) valid — nama built-in & salah (rpmsg_qcom_smd, qcom-icc-bwmon) dihapus
+# 6G. Daftar modul loadable (=m) valid — gunakan if/then agar aman dengan set -euo pipefail
 mkdir -p "${ROOTFS_DIR}/etc/modules.d"
 : > "${ROOTFS_DIR}/etc/modules.d/99-santoni"
-grep -q "^CONFIG_CRYPTO_DEV_QCOM_RNG=m" "${KERNEL_DIR}/.config" && echo "qcom-rng" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
-grep -q "^CONFIG_QCOM_ICC_BWMON=m" "${KERNEL_DIR}/.config" && echo "icc-bwmon" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
+if grep -q "^CONFIG_CRYPTO_DEV_QCOM_RNG=m$" "${KERNEL_DIR}/.config"; then
+    echo "qcom-rng" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
+fi
+if grep -q "^CONFIG_QCOM_ICC_BWMON=m$" "${KERNEL_DIR}/.config"; then
+    echo "icc-bwmon" >> "${ROOTFS_DIR}/etc/modules.d/99-santoni"
+fi
 
 # 6H. Ekstraksi Firmware Read-Only khusus MSM8940 santoni (/etc/init.d/santoni-fw, START=10)
 mkdir -p "${ROOTFS_DIR}/etc/init.d"
@@ -1296,7 +1390,7 @@ start_service() {
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/init.d/qcom-ipc"
 
-# 6J. One-Shot Profil Dingin CPU (Default 960MHz + Schedutil) & Guard Power Supply
+# 6J. One-Shot Profil Dingin CPU (Default 960MHz -> c0=902.4MHz, c1=960MHz + Schedutil)
 mkdir -p "${ROOTFS_DIR}/usr/sbin" "${ROOTFS_DIR}/etc/default"
 cat << EOF > "${ROOTFS_DIR}/etc/default/santoni-guard"
 COOL_MAX_KHZ="${COOL_MAX_KHZ}"
@@ -1321,7 +1415,8 @@ for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -n "${COOL_MAX}" ] && [ -w "${pol}/scaling_max_freq" ] && echo "${COOL_MAX}" > "${pol}/scaling_max_freq" 2>/dev/null || true
 done
 
-# Aman (no-op) bila driver smbchg/pmi8994_fg tidak mengekspos node Android charging_enabled/input_suspend
+# Catatan 7.1.3: qcom-smbchg & pmi8994_fg tidak mengekspos charging_enabled/input_suspend;
+# blok ini aman (no-op) bila file tidak tersedia.
 for ps in /sys/class/power_supply/*; do
     [ -d "${ps}" ] || continue
     [ -w "${ps}/charging_enabled" ] && echo 0 > "${ps}/charging_enabled" 2>/dev/null || true
