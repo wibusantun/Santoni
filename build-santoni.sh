@@ -42,7 +42,7 @@ JOBS="${JOBS:-$(nproc)}"
 # Plafon frekuensi router headless 24/7:
 # OPP c0 (cpu0..3): 768000 / 902400 / 998400 / 1094400 -> terkunci 902400 kHz
 # OPP c1 (cpu4..7): 960000 .. 1401600                   -> terkunci 960000 kHz
-COOL_MAX_KHZ="${COOL_MAX_KHZ:-960000}"
+COOL_MAX_KHZ="${COOL_MAX_KHZ:-768000}"
 WAN_APN="${WAN_APN:-internet}"
 WAN_IPTYPE="${WAN_IPTYPE:-ipv4}"
 WIFI_CHANNEL="${WIFI_CHANNEL:-1}"
@@ -388,7 +388,7 @@ ${SC} --enable CONFIG_CPU_IDLE_MULTIPLE_DRIVERS
 ${SC} --enable CONFIG_CPU_IDLE_GOV_MENU
 ${SC} --enable CONFIG_CPU_IDLE_GOV_TEO
 ${SC} --enable CONFIG_ARM_PSCI_CPUIDLE
-${SC} --disable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
+${SC} --enable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
 ${SC} --enable CONFIG_DT_IDLE_STATES
 ${SC} --enable CONFIG_DT_IDLE_GENPD
 ${SC} --enable CONFIG_WQ_POWER_EFFICIENT_DEFAULT
@@ -579,6 +579,7 @@ req_y=(
     CONFIG_BLK_DEV_DM
     CONFIG_MMC_SDHCI_MSM
     CONFIG_ARM_PSCI_CPUIDLE
+    CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
     CONFIG_QCOM_RPMPD
     CONFIG_QCOM_SMEM
     CONFIG_RPMSG
@@ -629,7 +630,7 @@ for sym in "${req_ym[@]}"; do
     fi
 done
 
-for sym in CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
+for sym in CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
     if grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^${sym}=" .config | head -n1 || true)"
         warn "ASSERT GAGAL (wajib mati): ${sym} -> ${actual}"
@@ -1463,8 +1464,15 @@ EOF
 
 cat << 'EOF' > "${ROOTFS_DIR}/usr/sbin/santoni-guardd"
 #!/bin/sh
-COOL_MAX_KHZ="${COOL_MAX_KHZ:-960000}"
+COOL_MAX_KHZ="${COOL_MAX_KHZ:-768000}"
+CHG_LIMIT_UA="${CHG_LIMIT_UA:-500000}"
 [ -r /etc/default/santoni-guard ] && . /etc/default/santoni-guard
+
+# Tunggu cpufreq policy muncul (maks 10 detik) agar tidak lolos kosong di S12
+for _n in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies ] && break
+    sleep 1
+done
 
 for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -f "${pol}/scaling_available_frequencies" ] || continue
@@ -1480,10 +1488,11 @@ for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -n "${COOL_MAX}" ] && [ -w "${pol}/scaling_max_freq" ] && echo "${COOL_MAX}" > "${pol}/scaling_max_freq" 2>/dev/null || true
 done
 
-# Catatan 7.1.3: qcom-smbchg & pmi8994_fg tidak mengekspos charging_enabled/input_suspend;
-# blok ini aman (no-op) bila file tidak tersedia.
+# Batasi arus input/cas qcom-smbchg (500 mA default) agar PMIC pmi8950 tidak panas 24/7
 for ps in /sys/class/power_supply/*; do
     [ -d "${ps}" ] || continue
+    [ -w "${ps}/input_current_limit" ] && echo "${CHG_LIMIT_UA}" > "${ps}/input_current_limit" 2>/dev/null || true
+    [ -w "${ps}/constant_charge_current" ] && echo "${CHG_LIMIT_UA}" > "${ps}/constant_charge_current" 2>/dev/null || true
     [ -w "${ps}/charging_enabled" ] && echo 0 > "${ps}/charging_enabled" 2>/dev/null || true
     [ -w "${ps}/input_suspend" ] && echo 0 > "${ps}/input_suspend" 2>/dev/null || true
 done
