@@ -4,6 +4,7 @@
 # Target Board  : xiaomi-santoni (Qualcomm Snapdragon 435 / MSM8940)
 # Kernel Target : msm89x7/7.1.3 (fallback msm89x7/7.0.9)
 # Profile       : Headless + Cool Cap 768MHz + Bypass Charging + WFI + NO_HZ_IDLE
+#                 + Auto-Panic Reboot (10s) + Thermal Grace Delay (5s)
 # Output Files  : 1) out/lk2nd-santoni.img                    -> fastboot flash boot
 #                 2) out/xiaomi-santoni-userdata-openwrt.img  -> fastboot flash userdata
 # ==============================================================================
@@ -39,12 +40,13 @@ export ARCH="arm64"
 export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 JOBS="${JOBS:-$(nproc)}"
 
-# Plafon frekuensi router headless 24/7:
+# Parameter router headless 24/7 (CHG_LIMIT_UA dihapus; bypass charging murni di kernel probe):
 COOL_MAX_KHZ="${COOL_MAX_KHZ:-768000}"
-CHG_LIMIT_UA="${CHG_LIMIT_UA:-500000}"
 WAN_APN="${WAN_APN:-internet}"
 WAN_IPTYPE="${WAN_IPTYPE:-ipv4}"
 WIFI_CHANNEL="${WIFI_CHANNEL:-1}"
+WIFI_SSID="${WIFI_SSID:-Santoni-OpenWrt}"
+WIFI_KEY="${WIFI_KEY:-SantoniAP2026}"
 FORCE_FETCH="${FORCE_FETCH:-0}"
 
 # Sumber Kernel (prioritaskan checkout lokal linux-santoni-7.1.3 di workspace)
@@ -105,6 +107,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+[ "${#WIFI_KEY}" -ge 8 ] || err "WIFI_KEY minimal 8 karakter untuk WPA2-PSK2!"
+
 mkdir -p "${SRC_DIR}" "${OUT_DIR}" "${MOD_STAGING}" "${INITRD_DIR}" "${ROOTFS_DIR}" "${MNT_ROOT}"
 
 # ==============================================================================
@@ -113,7 +117,7 @@ mkdir -p "${SRC_DIR}" "${OUT_DIR}" "${MOD_STAGING}" "${INITRD_DIR}" "${ROOTFS_DI
 log "[1/7] Memeriksa dependensi host & cross-compiler aarch64..."
 
 NEED_APT=0
-for tool in aarch64-linux-gnu-gcc bc bison flex dtc cpp mkbootimg img2simg sfdisk kpartx cpio zstd python3 wget git make tar gzip xz; do
+for tool in "${CROSS_COMPILE}gcc" "${CROSS_COMPILE}readelf" bc bison flex dtc cpp mkbootimg img2simg sfdisk kpartx losetup mkfs.ext2 mkfs.ext4 depmod modprobe cpio zstd python3 wget curl git make tar gzip xz; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         NEED_APT=1
         break
@@ -125,7 +129,7 @@ if [ "${NEED_APT}" -eq 1 ]; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
         gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
-        mkbootimg android-sdk-libsparse-utils kpartx fdisk e2fsprogs dosfstools \
+        mkbootimg android-sdk-libsparse-utils kpartx fdisk mount e2fsprogs dosfstools \
         cpio zstd xz-utils gzip tar wget curl git python3 ca-certificates kmod
 fi
 
@@ -194,7 +198,12 @@ ACTUAL_SERIES="${ACTUAL_FULL%.*}"
     err "Seri kernel tidak cocok! Ditemukan ${ACTUAL_FULL}, diharapkan seri ${EXPECTED_SERIES}."
 log "OK: Sumber kernel terverifikasi versi ${ACTUAL_FULL} (branch: ${ACTIVE_BRANCH})."
 
-if [ ! -f "${LK2ND_IN}" ] || [ ! -f "${PMOS_INITRAMFS_IN}" ]; then
+NEED_PMOS_IPC=0
+if [ ! -x "${PMOS_CHROOT}/usr/bin/pd-mapper" ] || { [ ! -f "${PMOS_CHROOT}/usr/bin/rmtfs" ] && [ ! -f "${PMOS_CHROOT}/usr/sbin/rmtfs" ]; }; then
+    NEED_PMOS_IPC=1
+fi
+
+if [ ! -f "${LK2ND_IN}" ] || [ ! -f "${PMOS_INITRAMFS_IN}" ] || [ "${NEED_PMOS_IPC}" -eq 1 ]; then
     if ! command -v pmbootstrap >/dev/null 2>&1; then
         log "Mengunduh pmbootstrap untuk menyiapkan lk2nd & initramfs qcom-msm89x7..."
         if [ ! -d "${HOME}/.local/share/pmbootstrap-src" ]; then
@@ -256,14 +265,16 @@ EOF
 fi
 
 if [ ! -f "${LK2ND_IN}" ] && [ -d "${PMOS_CHROOT}" ]; then
-    FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*.img" 2>/dev/null | head -n1 || true)"
+    FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*msm8952*.img" 2>/dev/null | head -n1 || true)"
+    [ -z "${FOUND_LK2ND}" ] && FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*.img" 2>/dev/null | head -n1 || true)"
     if [ -z "${FOUND_LK2ND}" ] && command -v pmbootstrap >/dev/null 2>&1; then
-        pmbootstrap chroot -r -- apk add lk2nd-msm8953 2>/dev/null || true
-        FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*.img" 2>/dev/null | head -n1 || true)"
+        pmbootstrap chroot -r -- apk add lk2nd-msm8952 2>/dev/null || true
+        FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*msm8952*.img" 2>/dev/null | head -n1 || true)"
+        [ -z "${FOUND_LK2ND}" ] && FOUND_LK2ND="$(find "${PMOS_CHROOT}" "${PMOS_WORK}" -name "lk2nd*.img" 2>/dev/null | head -n1 || true)"
     fi
     [ -n "${FOUND_LK2ND}" ] && cp -f "${FOUND_LK2ND}" "${LK2ND_IN}"
 fi
-[ -f "${LK2ND_IN}" ] || err "File lk2nd-msm8953 tidak ditemukan: ${LK2ND_IN}"
+[ -f "${LK2ND_IN}" ] || err "File lk2nd-msm8952 tidak ditemukan: ${LK2ND_IN}"
 
 if [ ! -f "${PMOS_INITRAMFS_IN}" ] && [ -d "${PMOS_CHROOT}/boot" ]; then
     FOUND_INITRD="$(find "${PMOS_CHROOT}/boot" -maxdepth 1 -name "initramfs*" ! -name "*-extra" | sort | head -n1 || true)"
@@ -289,17 +300,13 @@ fi
 log "[3/7] Mengonfigurasi .config kernel ${ACTUAL_FULL} khusus ${TARGET_BOARD}..."
 
 cd "${KERNEL_DIR}"
-git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/soc/qcom/ drivers/cpuidle/cpuidle-psci.c drivers/power/supply/qcom-smbchg.c 2>/dev/null || true
-
-# Tanpa patch C cpuidle-psci.c & tanpa patch DTS usb-detect: murni upstream (WFI, qcom-smbchg=y).
+git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/power/supply/qcom-smbchg.c 2>/dev/null || true
 
 # MSM8940 tidak memiliki BAM-DMUX; wajib pakai drivers/net/ipa2-lite (CONFIG_QCOM_IPA2_LITE)
-if [ -d "drivers/net/ipa2-lite" ] && grep -q "^config QCOM_IPA2_LITE$" drivers/net/ipa2-lite/Kconfig 2>/dev/null; then
-    MODEM_DATA_MODE="ipa2_lite"
-    log "Audit Kernel: Driver IPA2-Lite terdeteksi (MODEM_DATA_MODE=ipa2_lite)."
-else
+if [ ! -d "drivers/net/ipa2-lite" ] || ! grep -q "^config QCOM_IPA2_LITE$" drivers/net/ipa2-lite/Kconfig 2>/dev/null; then
     err "MSM8940 (santoni) wajib memiliki drivers/net/ipa2-lite (CONFIG_QCOM_IPA2_LITE)! Source ${KERNEL_DIR} tidak sesuai."
 fi
+log "Audit Kernel: Driver IPA2-Lite terdeteksi."
 
 if [ -s "${KERNEL_BASE_CFG}" ]; then
     log "Memakai base config: ${KERNEL_BASE_CFG}"
@@ -312,18 +319,25 @@ fi
 SC="./scripts/config"
 [ -x "${SC}" ] || chmod +x "${SC}"
 
-# Di 7.1.3 CONFIG_MODULE_COMPRESS_NONE sudah tidak ada; cukup matikan CONFIG_MODULE_COMPRESS
+# Modul tetap .ko mentah (kompatibel symlink 6B & kmodloader OpenWrt);
+# FW_LOADER_COMPRESS_ZSTD tetap aktif bila ada firmware .zst.
 sed -i '/CONFIG_MODULE_COMPRESS/d' .config
 ${SC} --disable CONFIG_MODULE_COMPRESS
 ${SC} --disable CONFIG_MODULE_COMPRESS_ALL
 ${SC} --disable CONFIG_MODULE_COMPRESS_ZSTD
 ${SC} --disable CONFIG_MODULE_COMPRESS_XZ
 ${SC} --disable CONFIG_MODULE_COMPRESS_GZIP
+${SC} --enable CONFIG_FW_LOADER_COMPRESS
+${SC} --enable CONFIG_FW_LOADER_COMPRESS_ZSTD
+
+# Matikan opsi Clang-only / BTF (build memakai GCC tanpa pahole)
+${SC} --disable CONFIG_DEBUG_INFO_BTF || true
+${SC} --disable CONFIG_CFI_CLANG || true
+${SC} --disable CONFIG_SHADOW_CALL_STACK || true
 
 # --- 3A. Pangkas Subsistem Layar, GPU, Kamera, Audio, & Touch (Headless Murni) ---
 for headless_off in \
     CONFIG_DRM \
-    CONFIG_DRM_MSM \
     CONFIG_BACKLIGHT_QCOM_WLED \
     CONFIG_SOUND \
     CONFIG_MEDIA_SUPPORT \
@@ -335,7 +349,6 @@ for headless_off in \
     CONFIG_INPUT_TOUCHSCREEN \
     CONFIG_INPUT_JOYSTICK \
     CONFIG_INPUT_TABLET \
-    CONFIG_VIDEO_QCOM_CAMSS \
     CONFIG_LEDS_AW2013; do
     ${SC} --disable "${headless_off}" || true
 done
@@ -379,7 +392,9 @@ ${SC} --enable CONFIG_CRYPTO_HW
 ${SC} --module CONFIG_CRYPTO_DEV_QCOM_RNG
 ${SC} --enable CONFIG_INPUT_EVDEV
 
-# --- 3C. Pendinginan & Manajemen Daya: WFI (cpuidle: none), NO_HZ_IDLE, HZ_300, Conservative, Thermal ---
+# --- 3C. Pendinginan, Stabilitas 24/7, & Daya: WFI, NO_HZ_IDLE, HZ_300, Conservative ---
+${SC} --set-val CONFIG_PANIC_TIMEOUT 10
+${SC} --set-val CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS 5000
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS
 ${SC} --enable CONFIG_PM_GENERIC_DOMAINS_OF
 ${SC} --enable CONFIG_CPU_IDLE
@@ -388,6 +403,7 @@ ${SC} --enable CONFIG_CPU_IDLE_GOV_MENU
 ${SC} --enable CONFIG_CPU_IDLE_GOV_TEO
 ${SC} --disable CONFIG_ARM_PSCI_CPUIDLE
 ${SC} --disable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
+${SC} --disable CONFIG_ARM_QCOM_SPM_CPUIDLE || true
 ${SC} --enable CONFIG_DT_IDLE_STATES
 ${SC} --enable CONFIG_DT_IDLE_GENPD
 ${SC} --enable CONFIG_WQ_POWER_EFFICIENT_DEFAULT
@@ -579,6 +595,7 @@ check_cfg_fail=0
 req_y=(
     CONFIG_BLK_DEV_DM
     CONFIG_MMC_SDHCI_MSM
+    CONFIG_FW_LOADER_COMPRESS_ZSTD
     CONFIG_NO_HZ_IDLE
     CONFIG_HZ_300
     CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE
@@ -596,6 +613,7 @@ req_y=(
     CONFIG_THERMAL_HWMON
     CONFIG_USB_CHIPIDEA_HOST
     CONFIG_USB_CHIPIDEA_UDC
+    CONFIG_USB_F_NCM
     CONFIG_CHARGER_QCOM_SMBCHG
     CONFIG_QCOM_RPROC_COMMON
     CONFIG_QCOM_Q6V5_COMMON
@@ -612,6 +630,15 @@ req_y=(
     CONFIG_MAC80211
     CONFIG_WCN36XX
     CONFIG_RMNET
+    CONFIG_TUN
+    CONFIG_BRIDGE
+    CONFIG_VLAN_8021Q
+    CONFIG_NF_TABLES
+    CONFIG_NFT_TPROXY
+    CONFIG_NFT_FLOW_OFFLOAD
+    CONFIG_NF_FLOW_TABLE
+    CONFIG_NET_SCH_FQ_CODEL
+    CONFIG_NET_SCH_CAKE
     CONFIG_TCP_CONG_BBR
 )
 for sym in "${req_y[@]}"; do
@@ -622,7 +649,16 @@ for sym in "${req_y[@]}"; do
     fi
 done
 
-req_ym=(CONFIG_CRYPTO_DEV_QCOM_RNG)
+for kv in "CONFIG_PANIC_TIMEOUT=10" "CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=5000"; do
+    if ! grep -q "^${kv}$" .config; then
+        sym="${kv%%=*}"
+        actual="$(grep -E "^(# )?${sym}( |=)" .config | head -n1 || true)"
+        warn "ASSERT GAGAL (nilai wajib ${kv}): ${actual:-TIDAK ADA}"
+        check_cfg_fail=1
+    fi
+done
+
+req_ym=(CONFIG_CRYPTO_DEV_QCOM_RNG CONFIG_WIREGUARD)
 for sym in "${req_ym[@]}"; do
     if ! grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^(# )?${sym}( |=)" .config | head -n1 || true)"
@@ -631,7 +667,7 @@ for sym in "${req_ym[@]}"; do
     fi
 done
 
-for sym in CONFIG_ARM_PSCI_CPUIDLE CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_QCOM_ICC_BWMON CONFIG_CHARGER_QCOM_SMB2 CONFIG_BATTERY_PMI8994_FG CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
+for sym in CONFIG_MODULE_COMPRESS CONFIG_DRM CONFIG_MEDIA_SUPPORT CONFIG_ARM_PSCI_CPUIDLE CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_ARM_QCOM_SPM_CPUIDLE CONFIG_QCOM_ICC_BWMON CONFIG_CHARGER_QCOM_SMB2 CONFIG_BATTERY_PMI8994_FG CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
     if grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^${sym}=" .config | head -n1 || true)"
         warn "ASSERT GAGAL (wajib mati): ${sym} -> ${actual}"
@@ -738,21 +774,23 @@ if "/* santoni-headless-override */" not in src:
 else:
     print("INFO: DTS headless sudah terpasang.")
 
-# 2. Patch bypass charging minimal di qcom-smbchg.c:
-#    Saat probe(), ubah smbchg_charging_enable(chip, true) -> false agar baterai tidak
-#    terus dicas 24/7 (power path USBIN tetap aktif untuk menyalakan board).
+# 2. Patch bypass charging tegas di qcom-smbchg.c (fail-fast bila anchor berubah)
 smbchg_c = "drivers/power/supply/qcom-smbchg.c"
-if os.path.exists(smbchg_c):
-    s_src = open(smbchg_c).read()
-    old_chg = "ret = smbchg_charging_enable(chip, true);"
-    new_chg = "ret = smbchg_charging_enable(chip, false);"
-    if new_chg in s_src and old_chg not in s_src:
-        print("INFO: Patch bypass charging qcom-smbchg.c sudah terpasang.")
-    elif s_src.count(old_chg) == 1:
-        open(smbchg_c, "w").write(s_src.replace(old_chg, new_chg, 1))
-        print("OK: Patch bypass charging diterapkan -> smbchg_charging_enable(chip, false) di qcom-smbchg.c")
-    else:
-        print(f"WARN: anchor bypass charging ketemu {s_src.count(old_chg)}x di {smbchg_c}, dilewati.", file=sys.stderr)
+if not os.path.exists(smbchg_c):
+    print(f"ERROR: File tidak ditemukan -> {smbchg_c}", file=sys.stderr)
+    sys.exit(1)
+
+s_src = open(smbchg_c).read()
+old_chg = "ret = smbchg_charging_enable(chip, true);"
+new_chg = "ret = smbchg_charging_enable(chip, false);"
+if new_chg in s_src and old_chg not in s_src:
+    print("INFO: Patch bypass charging qcom-smbchg.c sudah terpasang.")
+elif s_src.count(old_chg) == 1:
+    open(smbchg_c, "w").write(s_src.replace(old_chg, new_chg, 1))
+    print("OK: Patch bypass charging diterapkan -> smbchg_charging_enable(chip, false) di qcom-smbchg.c")
+else:
+    print(f"ERROR: anchor bypass charging ketemu {s_src.count(old_chg)}x di {smbchg_c} (wajib tepat 1x).", file=sys.stderr)
+    sys.exit(1)
 
 # 3. Patch wcn36xx AP multicast (cegah crash firmware WCN3620 pada mode AP bridge)
 wcn_smd = "drivers/net/wireless/ath/wcn36xx/smd.c"
@@ -765,57 +803,45 @@ m_fn = re.search(r'(int\s+wcn36xx_smd_set_mc_list\s*\([^)]*\)\s*\{[\s\S]*?\n\tin
 if not m_fn:
     print("ERROR: Fungsi wcn36xx_smd_set_mc_list tidak ditemukan!", file=sys.stderr)
     sys.exit(1)
-if "NL80211_IFTYPE_AP" in m_fn.group(1):
+after_decl = src[m_fn.end(1):m_fn.end(1) + 250]
+if "NL80211_IFTYPE_AP" in m_fn.group(1) or "NL80211_IFTYPE_AP" in after_decl:
     print("INFO: Patch wcn36xx AP multicast sudah terpasang.")
 else:
-    patched = m_fn.group(1) + "\n\tif (vif && vif->type == NL80211_IFTYPE_AP)\n\t\treturn 0;\n"
-    src = src[:m_fn.start(1)] + patched + src[m_fn.end(1):]
+    ins_pos = m_fn.end(1)
+    if src[ins_pos:ins_pos + 1] == "\n":
+        ins_pos += 1
+    patch_txt = "\tif (vif && vif->type == NL80211_IFTYPE_AP)\n\t\treturn 0;\n\n"
+    src = src[:ins_pos] + patch_txt + src[ins_pos:]
     open(wcn_smd, "w").write(src)
     print("OK: Patch wcn36xx AP multicast diterapkan -> drivers/net/wireless/ath/wcn36xx/smd.c")
 
-# 4. Patch qcom_smd.c & smsm.c (fast-path legacy qcom,ipc bila DT tanpa "mboxes")
-def detect_smsm_errno(text):
-    m = re.search(r'smsm_parse_mbox\s*\([^)]*\)\s*;[\s\S]{0,300}', text)
-    if m:
-        snippet = m.group(0)
-        if "-ENODEV" in snippet and "-ENOENT" not in snippet:
-            return "-ENODEV"
-    return "-ENOENT"
+# 4. Patch qcom_smd.c (guard dev->of_node "mboxes" untuk rpm/smd-edge tanpa ubah DTS rpm)
+#    Patch hantu smsm.c dihapus: node smsm memang sudah memiliki mboxes di msm8937.dtsi:587.
+smd_c = "drivers/rpmsg/qcom_smd.c"
+if not os.path.exists(smd_c):
+    print(f"ERROR: File tidak ditemukan -> {smd_c}", file=sys.stderr)
+    sys.exit(1)
 
-of_h = open("include/linux/of.h").read() if os.path.exists("include/linux/of.h") else ""
-if "of_property_present" in of_h:
-    smd_mbox_guard = 'of_property_present(node, "mboxes")'
-    smsm_mbox_guard = 'smsm->mbox_client.dev && of_property_present(smsm->mbox_client.dev->of_node, "mboxes")'
+s_smd = open(smd_c).read()
+guard = 'of_property_present(dev->of_node, "mboxes")'
+if guard in s_smd:
+    print(f"INFO: Guard mboxes sudah terpasang -> {smd_c}")
 else:
-    smd_mbox_guard = 'of_find_property(node, "mboxes", NULL)'
-    smsm_mbox_guard = 'smsm->mbox_client.dev && of_find_property(smsm->mbox_client.dev->of_node, "mboxes", NULL)'
-
-ipc_targets = [
-    ("drivers/rpmsg/qcom_smd.c", smd_mbox_guard, "-ENOENT"),
-    ("drivers/soc/qcom/smsm.c", smsm_mbox_guard, None),
-]
-for rel_path, guard, fixed_err in ipc_targets:
-    if not os.path.exists(rel_path):
-        print(f"ERROR: File tidak ditemukan -> {rel_path}", file=sys.stderr)
+    pat = re.compile(r'^([ \t]+)edge->mbox_chan = mbox_request_channel\(&edge->mbox_client, 0\);$', re.M)
+    matches = list(pat.finditer(s_smd))
+    if len(matches) != 1:
+        print(f"ERROR: Ditemukan {len(matches)} baris target mbox_request_channel di {smd_c} (wajib tepat 1x).", file=sys.stderr)
         sys.exit(1)
-    src = open(rel_path).read()
-    pat = r'([ \t]*)([a-zA-Z0-9_>-]+\s*=\s*)mbox_request_channel\(([^;]+)\);'
-    if guard in src:
-        print(f"INFO: Patch legacy qcom,ipc sudah terpasang -> {rel_path}")
-    elif re.search(pat, src):
-        err_code = fixed_err if fixed_err else detect_smsm_errno(src)
-        repl = (
-            rf'\1if ({guard})\n'
-            r'\1\t\2mbox_request_channel(\3);\n'
-            r'\1else\n'
-            rf'\1\t\2ERR_PTR({err_code});'
-        )
-        src = re.sub(pat, repl, src, count=1)
-        open(rel_path, "w").write(src)
-        print(f"OK: Patch legacy qcom,ipc diterapkan ({err_code}) -> {rel_path}")
-    else:
-        print(f"ERROR: Pola mbox_request_channel tidak cocok -> {rel_path}", file=sys.stderr)
-        sys.exit(1)
+    m = matches[0]
+    ind = m.group(1)
+    repl = (
+        f'{ind}if ({guard})\n'
+        f'{ind}\tedge->mbox_chan = mbox_request_channel(&edge->mbox_client, 0);\n'
+        f'{ind}else\n'
+        f'{ind}\tedge->mbox_chan = ERR_PTR(-ENOENT);'
+    )
+    open(smd_c, "w").write(s_smd[:m.start()] + repl + s_smd[m.end():])
+    print(f"OK: Guard mboxes (-ENOENT) diterapkan -> {smd_c}")
 PYEOF
 
 if ! make -j"${JOBS}" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" Image.gz "${TARGET_DTB_REL}" modules; then
@@ -953,8 +979,10 @@ else:
 if is_disabled(r"remoteproc@a204000\s*\{", txt) is not False:
     failed.append("remoteproc@a204000 (wcnss) bukan okay")
 
-if re.search(r"cpu@[0-3]\s*\{[^}]*cpu-idle-states", txt):
-    failed.append("cpu@0..3 tercemar cpu-idle-states")
+for m_cpu in re.finditer(r"cpu@[0-9a-f]+\s*\{[^}]*\}", txt):
+    if "cpu-idle-states" in m_cpu.group(0):
+        node_name = m_cpu.group(0).split("{", 1)[0].strip()
+        failed.append(f"{node_name} tercemar cpu-idle-states")
 
 if failed:
     print("ERROR: Verifikasi DTB gagal -> " + ", ".join(failed), file=sys.stderr)
@@ -966,14 +994,8 @@ PYEOF
 rm -rf "${MOD_STAGING:?}"/*
 make ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" INSTALL_MOD_PATH="${MOD_STAGING}" modules_install
 
-find "${MOD_STAGING}/lib/modules/${KERNELRELEASE}" \
-    \( -name "*.ko.zst" -o -name "*.ko.zstd" -o -name "*.ko.xz" -o -name "*.ko.gz" \) | while read -r mf; do
-    case "${mf}" in
-        *.zst|*.zstd) zstd -d --rm -q "${mf}" ;;
-        *.xz)         xz -d -q "${mf}" ;;
-        *.gz)         gzip -d -q "${mf}" ;;
-    esac
-done
+COMPRESSED_KO="$(find "${MOD_STAGING}/lib/modules/${KERNELRELEASE}" \( -name "*.ko.zst" -o -name "*.ko.zstd" -o -name "*.ko.xz" -o -name "*.ko.gz" \) | head -n1 || true)"
+[ -z "${COMPRESSED_KO}" ] || err "Modul terkompresi tidak terduga ditemukan (CONFIG_MODULE_COMPRESS wajib mati): ${COMPRESSED_KO}"
 rm -f "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/build" \
       "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/source"
 if [ -f "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/modules.builtin" ]; then
@@ -1020,7 +1042,7 @@ EXTRA_LUCI_PKGS=""
 [ -s "packages/luci-app-temp-status_0.8.1-r1_all.ipk" ] && EXTRA_LUCI_PKGS="${EXTRA_LUCI_PKGS} luci-app-temp-status"
 [ -s "packages/luci-app-cpu-status_0.6.3-r1_all.ipk" ] && EXTRA_LUCI_PKGS="${EXTRA_LUCI_PKGS} luci-app-cpu-status"
 
-if ! make image PROFILE="generic" ROOTFS_PARTSIZE=512 \
+if ! make image PROFILE="generic" \
     PACKAGES="luci luci-app-ttyd ucode-mod-fs rpcd-mod-iwinfo ${EXTRA_LUCI_PKGS} wifi-scripts wireless-regdb hostapd-common iwinfo wpad-mbedtls -wpad-basic-mbedtls iw-full -iw ip-full usbutils losetup htop openssh-sftp-server qmi-utils modemmanager luci-proto-modemmanager" \
     > "${WORK_DIR}/imagebuilder.log" 2>&1; then
     echo "=== DETAIL ERROR OPENWRT IMAGEBUILDER ==="
@@ -1057,9 +1079,11 @@ else
 fi
 
 INITRD_LOAD_SAVED=""
+# Filter tepat sesuai daftar modules-initfs qcom-msm89x7 (display/touch/panel/LED/audio/rndis),
+# tanpa ikut membuang sdhci-msm, qcom_q6v5_*, qcom_pbs, atau qcom-rng.
 if [ -f "${INITRD_MOD_DIR}/initramfs.load" ]; then
     INITRD_LOAD_SAVED="${WORK_DIR}/initramfs.load.tmp"
-    sed -E '/^[[:space:]]*(#|$)/d; /(panel|drm_panel|goodix|ft5x06|ilitek|touchscreen|novatek|himax|msm|adreno|snd|q6|venus|camss|rndis)/Id' \
+    sed -E '/^[[:space:]]*(#|$)/d; /(^|[-_])(panel|drm_panel|goodix|ft5x06|ilitek|touchscreen|novatek|himax|adreno|snd|venus|camss|rndis|atmel_mxt_ts|cyttsp5|edt_ft5x06|novatek_nvt_ts|rmi_core|rmi_i2c|tps65132_regulator|led_class_multicolor|leds_qcom_lpg)($|[-_])|^msm$|^drm_msm$|^q6(asm|afe|adm|routing|core|dsp)/Id' \
         "${INITRD_MOD_DIR}/initramfs.load" > "${INITRD_LOAD_SAVED}"
 fi
 
@@ -1071,9 +1095,10 @@ for meta_f in modules.order modules.builtin modules.builtin.modinfo; do
         cp -f "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/${meta_f}" "${INITRD_MOD_DIR}/${KERNELRELEASE}/"
 done
 
-STAGE1_REQ_MODS="dm-mod usb_f_ncm libcomposite"
+# dm-mod, usb_f_ncm, dan libcomposite sudah built-in (=y); salin hanya modul eksternal tersisa
+STAGE1_REQ_MODS=""
 if [ -n "${INITRD_LOAD_SAVED}" ] && [ -s "${INITRD_LOAD_SAVED}" ]; then
-    STAGE1_REQ_MODS="${STAGE1_REQ_MODS} $(tr '\n' ' ' < "${INITRD_LOAD_SAVED}")"
+    STAGE1_REQ_MODS="$(tr '\n' ' ' < "${INITRD_LOAD_SAVED}")"
     rm -f "${INITRD_LOAD_SAVED}"
 fi
 
@@ -1122,13 +1147,13 @@ cp -a "${MOD_STAGING}/lib/modules/${KERNELRELEASE}/." "${ROOTFS_DIR}/lib/modules
 (
     cd "${ROOTFS_DIR}/lib/modules/${KERNELRELEASE}"
     find ./kernel -type f -name '*.ko' -exec ln -sf {} ./ \; 2>/dev/null || true
-    if [ -f modules.builtin ]; then
-        awk '!seen[$0]++' modules.builtin > modules.builtin.tmp && mv modules.builtin.tmp modules.builtin
-    fi
 )
 depmod -b "${ROOTFS_DIR}" "${KERNELRELEASE}"
 
-# 6C. Salin binary IPC musl (rmtfs, pd-mapper, qrtr-ns/cfg/lookup) + verifikasi rantai .so
+# 6C. Salin binary IPC musl (rmtfs, pd-mapper, qrtr-ns/cfg/lookup) + verifikasi HANYA file yang disalin
+MUSL_COPIED_LIST="${WORK_DIR}/musl_copied.list"
+: > "${MUSL_COPIED_LIST}"
+
 resolve_musl_deps() {
     local target_elf="$1"
     local lib_dir="${ROOTFS_DIR}/usr/lib"
@@ -1145,7 +1170,12 @@ resolve_musl_deps() {
                     for src_so in "${sdir}/${base}"*; do
                         [ -e "${src_so}" ] || [ -L "${src_so}" ] || continue
                         local dst_so; dst_so="${lib_dir}/$(basename "${src_so}")"
-                        [ -e "${dst_so}" ] || [ -L "${dst_so}" ] || cp -a "${src_so}" "${dst_so}"
+                        if [ ! -e "${dst_so}" ] && [ ! -L "${dst_so}" ]; then
+                            cp -a "${src_so}" "${dst_so}"
+                            if [ -f "${dst_so}" ] && [ ! -L "${dst_so}" ]; then
+                                echo "${dst_so}" >> "${MUSL_COPIED_LIST}"
+                            fi
+                        fi
                     done
                     for copied in "${lib_dir}/${base}"*; do
                         if [ -f "${copied}" ] && ! [ -L "${copied}" ]; then
@@ -1163,9 +1193,11 @@ copy_musl_bin() {
     local dst_dir="${ROOTFS_DIR}/usr/bin"
     [ -f "${src_bin}" ] || return 0
     mkdir -p "${dst_dir}"
-    cp -f "${src_bin}" "${dst_dir}/$(basename "${src_bin}")"
-    chmod 0755 "${dst_dir}/$(basename "${src_bin}")"
-    resolve_musl_deps "${dst_dir}/$(basename "${src_bin}")"
+    local dst_bin="${dst_dir}/$(basename "${src_bin}")"
+    cp -f "${src_bin}" "${dst_bin}"
+    chmod 0755 "${dst_bin}"
+    echo "${dst_bin}" >> "${MUSL_COPIED_LIST}"
+    resolve_musl_deps "${dst_bin}"
 }
 
 if [ -d "${PMOS_CHROOT}" ]; then
@@ -1196,10 +1228,8 @@ for reqbin in /usr/bin/rmtfs /usr/bin/pd-mapper; do
     [ -x "${ROOTFS_DIR}${reqbin}" ] || err "Binary IPC wajib hilang di rootfs: ${reqbin}"
 done
 
-for target_elf in "${ROOTFS_DIR}/usr/bin/rmtfs" "${ROOTFS_DIR}/usr/bin/pd-mapper" "${ROOTFS_DIR}/usr/bin/qrtr-ns" "${ROOTFS_DIR}/usr/lib/"*.so*; do
-    if [ ! -f "${target_elf}" ] || [ -L "${target_elf}" ]; then
-        continue
-    fi
+sort -u "${MUSL_COPIED_LIST}" | while read -r target_elf; do
+    [ -f "${target_elf}" ] && [ ! -L "${target_elf}" ] || continue
     while read -r nlib; do
         case "${nlib}" in ""|libc.musl-*|ld-musl-*) continue ;; esac
         if [ ! -e "${ROOTFS_DIR}/usr/lib/${nlib}" ] && [ ! -e "${ROOTFS_DIR}/lib/${nlib}" ]; then
@@ -1208,7 +1238,7 @@ for target_elf in "${ROOTFS_DIR}/usr/bin/rmtfs" "${ROOTFS_DIR}/usr/bin/pd-mapper
     done < <("${CROSS_COMPILE}readelf" -d "${target_elf}" 2>/dev/null | awk '/NEEDED/ {gsub(/[\[\]]/, "", $5); print $5}')
 done
 
-# 6D. Regulatory DB & WCNSS_qcom_cfg.ini (Power Save IMPS/BMPS + Non-Bonding 20MHz)
+# 6D. Regulatory DB & WCNSS_qcom_cfg.ini (Mode AP Router 24/7: IMPS/BMPS/Suspend=0, HT20 20MHz)
 mkdir -p "${ROOTFS_DIR}/lib/firmware/wlan/prima" "${ROOTFS_DIR}/lib/firmware/qcom/msm8940"
 wget -q "https://git.kernel.org/pub/scm/linux/kernel/git/sforshee/wireless-regdb.git/plain/regulatory.db" \
     -O "${WORK_DIR}/regulatory.db" || true
@@ -1238,9 +1268,9 @@ fi
 sed -i '/^END$/d; /^gEnableImps=/d; /^gEnableBmps=/d; /^gEnableSuspend=/d; /^gChannelBondingMode24GHz=/d; /^gEnablePacketLog=/d' \
     "${ROOTFS_DIR}/lib/firmware/wlan/prima/WCNSS_qcom_cfg.ini"
 cat << 'EOF' >> "${ROOTFS_DIR}/lib/firmware/wlan/prima/WCNSS_qcom_cfg.ini"
-gEnableImps=1
-gEnableBmps=1
-gEnableSuspend=1
+gEnableImps=0
+gEnableBmps=0
+gEnableSuspend=0
 gChannelBondingMode24GHz=0
 gEnablePacketLog=0
 END
@@ -1255,17 +1285,28 @@ if [ -f "${ROOTFS_DIR}/etc/init.d/boot" ] && ! grep -q "ulimit -n 32768" "${ROOT
     chmod 0755 "${ROOTFS_DIR}/etc/init.d/boot"
 fi
 
-# 6F. Patch Hotplug ModemManager OpenWrt 24.10 (Filter ACTION!=add/remove & non-modem netdev) + modemmanager.sh
+# 6F. Patch Hotplug ModemManager OpenWrt 24.10 (TANPA 'exit 0' agar hotplug-call tidak terputus)
 for mm_hp in \
     "${ROOTFS_DIR}/etc/hotplug.d/net/25-modemmanager"* \
     "${ROOTFS_DIR}/etc/hotplug.d/tty/25-modemmanager"* \
     "${ROOTFS_DIR}/etc/hotplug.d/wwan/25-modemmanager"*; do
     [ -f "${mm_hp}" ] || continue
-    if ! grep -qF 'add|remove' "${mm_hp}"; then
-        sed -i '2i case "${ACTION}" in add|remove) ;; *) exit 0 ;; esac' "${mm_hp}"
-    fi
-    if ! grep -qF 'wlan*|phy*' "${mm_hp}"; then
-        sed -i '3i case "${INTERFACE:-}${DEVICENAME:-}" in wlan*|phy*|br-lan|usb0|lo) exit 0 ;; esac' "${mm_hp}"
+    if ! grep -qF '# santoni-mm-hotplug-guard' "${mm_hp}"; then
+        {
+            printf '# santoni-mm-hotplug-guard\n'
+            printf 'case "${ACTION:-}:${INTERFACE:-}${DEVICENAME:-}" in\n'
+            printf '\tadd:wlan*|add:phy*|add:br-lan|add:usb0|add:lo) ;;\n'
+            printf '\tremove:wlan*|remove:phy*|remove:br-lan|remove:usb0|remove:lo) ;;\n'
+            printf '\tadd:*|remove:*)\n'
+            printf '\t(\n'
+            sed '1{/^#!/d;}' "${mm_hp}"
+            printf '\n\t)\n'
+            printf '\t;;\n'
+            printf 'esac\n'
+        } > "${mm_hp}.new"
+        mv "${mm_hp}.new" "${mm_hp}"
+        chmod 0755 "${mm_hp}"
+        sh -n "${mm_hp}" || err "Sintaks hotplug ${mm_hp} rusak setelah patch!"
     fi
 done
 
@@ -1333,7 +1374,7 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
       if (in_td && $0 ~ /mmcli --modem="\$\{device\}" --simple-disconnect[[:space:]]*>\/dev\/null/) {
         print "\t\t" clean_qmap
       }
-      if (after_err) {
+      if (after_err && $0 !~ /\\[[:space:]]*$/) {
         print "\t" clean_qmap
         after_err = 0
       }
@@ -1346,7 +1387,10 @@ if [ -f "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" ]; then
     mv "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh.new" "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh"
     chmod 0755 "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh"
     sh -n "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || err "Sintaks modemmanager.sh rusak setelah patch!"
-    log "Audit modemmanager.sh: qmap_clean=$(grep -c 'qmapmux\*_\*' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true) (harap 3), mtu_guard=$(grep -c 'cat "/sys/class/net/\${wwan}/mtu"' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true)"
+    QMAP_CNT="$(grep -c 'qmapmux\*_\*' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true)"
+    MTU_CNT="$(grep -c 'cat "/sys/class/net/\${wwan}/mtu"' "${ROOTFS_DIR}/lib/netifd/proto/modemmanager.sh" || true)"
+    log "Audit modemmanager.sh: qmap_clean=${QMAP_CNT} (harap 3), mtu_guard=${MTU_CNT}"
+    [ "${QMAP_CNT}" -eq 3 ] || warn "Jumlah qmap_clean=${QMAP_CNT} berbeda dari 3 — cek diff modemmanager.sh."
 fi
 
 # 6G. Daftar modul loadable (=m) valid — tanpa icc-bwmon
@@ -1364,6 +1408,11 @@ START=10
 STOP=90
 
 STAMP="/lib/firmware/.fw_extracted"
+FW_ROOT="/lib/firmware"
+FW_SOC="/lib/firmware/qcom/msm8940"
+FW_PRIMA="/lib/firmware/wlan/prima"
+
+log() { logger -t santoni-fw "$*"; }
 
 find_part() {
     for uev in /sys/class/block/mmcblk*p*/uevent; do
@@ -1375,15 +1424,32 @@ find_part() {
     done
 }
 
+# Salin sekali ke FW_SOC lalu symlink ke FW_ROOT (hemat ruang 50% & bebas ketergantungan BusyBox 'cp -n')
+copy_and_link() {
+    local src="$1"
+    [ -e "$src" ] || return 0
+    local base
+    base="$(basename "$src")"
+    local dst="${FW_SOC}/${base}"
+    if [ ! -e "$dst" ]; then
+        if ! cp -r "$src" "$dst"; then
+            log "ERR: gagal menyalin ${src} -> ${dst}"
+            return 1
+        fi
+    fi
+    if [ ! -e "${FW_ROOT}/${base}" ] && [ ! -L "${FW_ROOT}/${base}" ]; then
+        ln -sf "qcom/msm8940/${base}" "${FW_ROOT}/${base}"
+    fi
+}
+
 start() {
     [ -f "${STAMP}" ] && return 0
 
-    mkdir -p /tmp/mnt_modem /tmp/mnt_persist \
-             /lib/firmware/qcom/msm8940 /lib/firmware/wlan/prima
+    mkdir -p /tmp/mnt_modem /tmp/mnt_persist "${FW_SOC}" "${FW_PRIMA}"
 
     MODEM_DEV=""
     for _i in $(seq 1 10); do
-        MODEM_DEV=$(find_part modem)
+        MODEM_DEV="$(find_part modem)"
         [ -n "${MODEM_DEV}" ] && [ -b "${MODEM_DEV}" ] && break
         sleep 1
     done
@@ -1391,42 +1457,62 @@ start() {
 
     if mount -t vfat -o ro,shortname=lower,uid=0,gid=0,fmask=0133,dmask=0022 "${MODEM_DEV}" /tmp/mnt_modem 2>/dev/null || \
        mount -o ro "${MODEM_DEV}" /tmp/mnt_modem 2>/dev/null; then
-        for dst in /lib/firmware /lib/firmware/qcom/msm8940; do
+        for base_dir in /tmp/mnt_modem/image /tmp/mnt_modem; do
+            [ -d "${base_dir}" ] || continue
             for prefix in modem mba wcnss ipa_fws cmnlib keymaster adsp; do
-                cp -rn /tmp/mnt_modem/image/${prefix}.* "${dst}/" 2>/dev/null || true
-                cp -rn /tmp/mnt_modem/${prefix}.* "${dst}/" 2>/dev/null || true
+                for f in "${base_dir}/${prefix}."*; do
+                    copy_and_link "$f" || true
+                done
             done
-            cp -rn /tmp/mnt_modem/image/qdsp6m.qdb "${dst}/" 2>/dev/null || true
-            cp -rn /tmp/mnt_modem/qdsp6m.qdb "${dst}/" 2>/dev/null || true
-            [ -d /tmp/mnt_modem/image/modem_pr ] && cp -rn /tmp/mnt_modem/image/modem_pr "${dst}/" 2>/dev/null || true
-            [ -d /tmp/mnt_modem/modem_pr ] && cp -rn /tmp/mnt_modem/modem_pr "${dst}/" 2>/dev/null || true
-            cp -rn /tmp/mnt_modem/image/*.jsn "${dst}/" 2>/dev/null || true
-            cp -rn /tmp/mnt_modem/*.jsn "${dst}/" 2>/dev/null || true
+            copy_and_link "${base_dir}/qdsp6m.qdb" || true
+            copy_and_link "${base_dir}/modem_pr" || true
+            for f in "${base_dir}/"*.jsn; do
+                copy_and_link "$f" || true
+            done
         done
-        umount /tmp/mnt_modem 2>/dev/null || true
+        umount /tmp/mnt_modem 2>/dev/null || log "WARN: gagal umount /tmp/mnt_modem"
+    else
+        log "ERR: gagal mount partisi modem (${MODEM_DEV})"
     fi
 
     PERSIST_DEV=""
     for _i in $(seq 1 10); do
-        PERSIST_DEV=$(find_part persist)
+        PERSIST_DEV="$(find_part persist)"
         [ -n "${PERSIST_DEV}" ] && [ -b "${PERSIST_DEV}" ] && break
         sleep 1
     done
     [ -z "${PERSIST_DEV}" ] && PERSIST_DEV="/dev/mmcblk0p26"
 
     if mount -o ro "${PERSIST_DEV}" /tmp/mnt_persist 2>/dev/null; then
-        find /tmp/mnt_persist -maxdepth 3 -name "WCNSS_qcom_wlan_nv.bin" \
-            -exec cp -f {} /lib/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin \; 2>/dev/null || true
-        find /tmp/mnt_persist -maxdepth 3 -name "WCNSS_qcom_wlan_nv.bin" \
-            -exec cp -f {} /lib/firmware/WCNSS_qcom_wlan_nv.bin \; 2>/dev/null || true
-        find /tmp/mnt_persist -maxdepth 3 -name "wlan_mac.bin" \
-            -exec cp -f {} /lib/firmware/wlan/prima/wlan_mac.bin \; 2>/dev/null || true
-        umount /tmp/mnt_persist 2>/dev/null || true
+        NV_SRC="$(find /tmp/mnt_persist -maxdepth 3 -name "WCNSS_qcom_wlan_nv.bin" | head -n1 || true)"
+        if [ -n "${NV_SRC}" ]; then
+            if cp -f "${NV_SRC}" "${FW_PRIMA}/WCNSS_qcom_wlan_nv.bin"; then
+                ln -sf "wlan/prima/WCNSS_qcom_wlan_nv.bin" "${FW_ROOT}/WCNSS_qcom_wlan_nv.bin"
+            else
+                log "ERR: gagal menyalin WCNSS_qcom_wlan_nv.bin"
+            fi
+        else
+            log "WARN: WCNSS_qcom_wlan_nv.bin tidak ditemukan di persist"
+        fi
+        MAC_SRC="$(find /tmp/mnt_persist -maxdepth 3 -name "wlan_mac.bin" | head -n1 || true)"
+        if [ -n "${MAC_SRC}" ]; then
+            cp -f "${MAC_SRC}" "${FW_PRIMA}/wlan_mac.bin" || log "WARN: gagal menyalin wlan_mac.bin"
+        fi
+        umount /tmp/mnt_persist 2>/dev/null || log "WARN: gagal umount /tmp/mnt_persist"
+    else
+        log "ERR: gagal mount partisi persist (${PERSIST_DEV})"
     fi
 
     rmdir /tmp/mnt_modem /tmp/mnt_persist 2>/dev/null || true
-    if [ -s /lib/firmware/modem.mdt ] && [ -s /lib/firmware/wcnss.mdt ]; then
+
+    if [ ! -s "${FW_SOC}/ipa_fws.mdt" ]; then
+        log "WARN: ipa_fws.mdt tidak ditemukan di ${FW_SOC}"
+    fi
+    if [ -s "${FW_SOC}/modem.mdt" ] && [ -s "${FW_SOC}/wcnss.mdt" ] && [ -s "${FW_PRIMA}/WCNSS_qcom_wlan_nv.bin" ]; then
         touch "${STAMP}"
+        log "OK: ekstraksi firmware santoni selesai (single-copy + symlink)."
+    else
+        log "ERR: firmware inti belum lengkap (cek modem.mdt, wcnss.mdt, WCNSS_qcom_wlan_nv.bin)."
     fi
 }
 EOF
@@ -1466,17 +1552,15 @@ start_service() {
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/init.d/qcom-ipc"
 
-# 6J. One-Shot Profil Dingin CPU (Default 768MHz + Conservative) & Batas Arus USB qcom-smbchg
+# 6J. One-Shot Profil Dingin CPU (Default 768MHz; governor conservative sudah default kernel)
 mkdir -p "${ROOTFS_DIR}/usr/sbin" "${ROOTFS_DIR}/etc/default"
 cat << EOF > "${ROOTFS_DIR}/etc/default/santoni-guard"
 COOL_MAX_KHZ="${COOL_MAX_KHZ}"
-CHG_LIMIT_UA="${CHG_LIMIT_UA}"
 EOF
 
 cat << 'EOF' > "${ROOTFS_DIR}/usr/sbin/santoni-guardd"
 #!/bin/sh
 COOL_MAX_KHZ="${COOL_MAX_KHZ:-768000}"
-CHG_LIMIT_UA="${CHG_LIMIT_UA:-500000}"
 [ -r /etc/default/santoni-guard ] && . /etc/default/santoni-guard
 
 # Tunggu cpufreq policy muncul (maks 10 detik) agar tidak lolos kosong di S12
@@ -1487,24 +1571,11 @@ done
 
 for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -f "${pol}/scaling_available_frequencies" ] || continue
-    if grep -qw conservative "${pol}/scaling_available_governors" 2>/dev/null; then
-        echo "conservative" > "${pol}/scaling_governor" 2>/dev/null || true
-    elif grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
-        echo "schedutil" > "${pol}/scaling_governor" 2>/dev/null || true
-    fi
     COOL_MAX=$(tr ' ' '\n' < "${pol}/scaling_available_frequencies" | awk -v lim="${COOL_MAX_KHZ}" '$1 > 0 && $1 <= lim {m=$1} END {print m}')
     if [ -z "${COOL_MAX}" ]; then
         COOL_MAX=$(tr ' ' '\n' < "${pol}/scaling_available_frequencies" | awk '$1 > 0 {print $1; exit}')
     fi
     [ -n "${COOL_MAX}" ] && [ -w "${pol}/scaling_max_freq" ] && echo "${COOL_MAX}" > "${pol}/scaling_max_freq" 2>/dev/null || true
-done
-
-# Atribut writable aktual qcom-smbchg di 7.1.3: input_current_limit, constant_charge_current, online
-# (Bypass charging utama sudah dimatikan di kernel probe via smbchg_charging_enable(chip, false))
-for ps in /sys/class/power_supply/*; do
-    [ -d "${ps}" ] || continue
-    [ -w "${ps}/input_current_limit" ] && echo "${CHG_LIMIT_UA}" > "${ps}/input_current_limit" 2>/dev/null || true
-    [ -w "${ps}/constant_charge_current" ] && echo 0 > "${ps}/constant_charge_current" 2>/dev/null || true
 done
 EOF
 chmod 0755 "${ROOTFS_DIR}/usr/sbin/santoni-guardd"
@@ -1531,6 +1602,8 @@ START=13
 STOP=88
 
 WIFI_CHANNEL="${WIFI_CHANNEL}"
+WIFI_SSID="${WIFI_SSID}"
+WIFI_KEY="${WIFI_KEY}"
 
 log() { logger -t santoni-hw "\$*"; }
 
@@ -1551,28 +1624,11 @@ start() {
         mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null || true
     fi
 
-    pgrep -x rmtfs >/dev/null 2>&1 || /etc/init.d/qcom-ipc start 2>/dev/null || true
-    sleep 1
-
-    # Driver modem (ipa2-lite, rmnet, rpmsg_wwan_ctrl, q6v5, wcn36xx) sudah built-in (=y)
     if [ -d /sys/bus/platform/devices/7900000.ipa ]; then
         log "IPA2-Lite node terdeteksi: 7900000.ipa"
     else
         log "PERINGATAN: Node 7900000.ipa belum terlihat di sysfs!"
     fi
-
-    # Daftarkan rmnet_ipa0 ke events.cache secara sinkron sebelum S70modemmanager start
-    for _n in 1 2 3 4 5; do [ -e /sys/class/net/rmnet_ipa0 ] && break; sleep 1; done
-    if [ -e /sys/class/net/rmnet_ipa0 ] && [ -f /etc/hotplug.d/net/25-modemmanager-net ] && \
-       ! grep -q ",rmnet_ipa0," /var/run/modemmanager/events.cache 2>/dev/null; then
-        _ipa_dp=\$(readlink -f /sys/class/net/rmnet_ipa0 2>/dev/null)
-        _ipa_dp="\${_ipa_dp#/sys}"
-        [ -z "\$_ipa_dp" ] && _ipa_dp="/devices/platform/soc@0/7900000.ipa/net/rmnet_ipa0"
-        ACTION=add INTERFACE=rmnet_ipa0 DEVPATH="\$_ipa_dp" sh /etc/hotplug.d/net/25-modemmanager-net
-        log "rmnet_ipa0 didaftarkan ke events.cache (\${_ipa_dp})"
-    fi
-
-    modprobe libcomposite 2>/dev/null || true
     mount -t configfs none /sys/kernel/config 2>/dev/null || true
     UDC_DEV=\$(ls /sys/class/udc | head -n1)
     if [ ! -d /sys/kernel/config/usb_gadget/g1 ]; then
@@ -1599,23 +1655,58 @@ start() {
     [ -d /sys/class/net/usb0 ] && ip link set usb0 up 2>/dev/null || true
     ip addr del 172.16.42.1/24 dev usb0 2>/dev/null || true
 
+    # Aktifkan direct-io tepat pada loop device backing device-mapper (tanpa menebak /dev/loop0)
     if command -v losetup >/dev/null 2>&1; then
-        losetup --direct-io=on /dev/loop0 2>/dev/null || true
+        for uev in /sys/class/block/dm-*/dm/name; do
+            [ -f "\$uev" ] || continue
+            DM_DIR="\$(dirname "\$(dirname "\$uev")")"
+            for sl in "\${DM_DIR}/slaves/"loop*; do
+                [ -e "\$sl" ] || continue
+                LOOP_B="/dev/\$(basename "\$sl")"
+                [ -b "\$LOOP_B" ] && losetup --direct-io=on "\$LOOP_B" 2>/dev/null || true
+            done
+        done
     fi
 
     (
-        # Tunggu remoteproc0 & remoteproc1 benar-benar ter-probe sebelum menyetel state & runtime PM
+        # Tunggu MPSS (4080000) & WCNSS (a204000) ter-probe berdasarkan alamat perangkat (bebas nomor urut)
         for _i in \$(seq 1 20); do
-            [ -d /sys/class/remoteproc/remoteproc0 ] && [ -d /sys/class/remoteproc/remoteproc1 ] && break
+            HAS_MSS=0; HAS_WCN=0
+            for rp in /sys/class/remoteproc/remoteproc*; do
+                [ -e "\$rp/device" ] || continue
+                RP_DEV="\$(readlink -f "\$rp/device" 2>/dev/null || true)"
+                case "\$RP_DEV" in
+                    *4080000*) HAS_MSS=1 ;;
+                    *a204000*) HAS_WCN=1 ;;
+                esac
+            done
+            [ "\$HAS_MSS" -eq 1 ] && [ "\$HAS_WCN" -eq 1 ] && break
             sleep 1
         done
         for rp in /sys/class/remoteproc/remoteproc*; do
             [ -f "\$rp/state" ] || continue
-            [ "\$(cat "\$rp/state")" = "offline" ] && echo start > "\$rp/state" 2>/dev/null || true
+            if [ "\$(cat "\$rp/state")" = "offline" ]; then
+                echo start > "\$rp/state" 2>/dev/null || log "WARN: gagal start \$(basename "\$rp")"
+            fi
+            [ -w "\$rp/device/power/control" ] && echo auto > "\$rp/device/power/control" 2>/dev/null || true
+            log "\$(basename "\$rp") (\$(cat "\$rp/name" 2>/dev/null || echo unknown)): \$(cat "\$rp/state" 2>/dev/null || echo unknown)"
         done
-        for pmc in /sys/class/remoteproc/remoteproc*/device/power/control; do
-            [ -w "\$pmc" ] && echo auto > "\$pmc" 2>/dev/null || true
+
+        # Daftarkan rmnet_ipa0 ke events.cache SETELAH remoteproc dinyalakan (cegah race condition)
+        for _n in \$(seq 1 25); do
+            [ -e /sys/class/net/rmnet_ipa0 ] && break
+            sleep 1
         done
+        if [ -e /sys/class/net/rmnet_ipa0 ] && [ -f /etc/hotplug.d/net/25-modemmanager-net ] && \
+           ! grep -q ",rmnet_ipa0," /var/run/modemmanager/events.cache 2>/dev/null; then
+            _ipa_dp=\$(readlink -f /sys/class/net/rmnet_ipa0 2>/dev/null)
+            _ipa_dp="\${_ipa_dp#/sys}"
+            [ -z "\$_ipa_dp" ] && _ipa_dp="/devices/platform/soc@0/7900000.ipa/net/rmnet_ipa0"
+            ACTION=add INTERFACE=rmnet_ipa0 DEVPATH="\$_ipa_dp" sh /etc/hotplug.d/net/25-modemmanager-net
+            log "rmnet_ipa0 didaftarkan ke events.cache (\${_ipa_dp})"
+        elif [ ! -e /sys/class/net/rmnet_ipa0 ]; then
+            log "PERINGATAN: rmnet_ipa0 belum muncul 25 detik setelah remoteproc start!"
+        fi
 
         # Wi-Fi AP: Gunakan channel statis (bukan 'auto') agar WCN3620 tidak gagal survei ACS
         for _i in \$(seq 1 25); do
@@ -1629,9 +1720,9 @@ start() {
                 uci set wireless.radio0.channel="\${WIFI_CHANNEL}"
                 uci set wireless.radio0.htmode='HT20'
                 uci set wireless.default_radio0.network='lan'
-                uci set wireless.default_radio0.ssid='Santoni-OpenWrt'
+                uci set wireless.default_radio0.ssid="\${WIFI_SSID}"
                 uci set wireless.default_radio0.encryption='psk2'
-                uci set wireless.default_radio0.key='12345678'
+                uci set wireless.default_radio0.key="\${WIFI_KEY}"
                 uci commit wireless
                 for _w in \$(seq 1 20); do
                     ubus list network.wireless >/dev/null 2>&1 && break
@@ -1642,7 +1733,7 @@ start() {
             fi
         fi
 
-        if command -v qmicli >/dev/null 2>&1; then
+        if command -v qmicli >/dev/null 2>&1 && ! pgrep -x ModemManager >/dev/null 2>&1; then
             for _i in \$(seq 1 15); do
                 qmicli -d qrtr://0 --dms-get-ids >/dev/null 2>&1 && break
                 sleep 1
@@ -1688,6 +1779,8 @@ start() {
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/init.d/santoni-hw"
 sh -n "${ROOTFS_DIR}/etc/init.d/santoni-hw" || err "Sintaks santoni-hw rusak!"
+sh -n "${ROOTFS_DIR}/etc/init.d/santoni-fw" || err "Sintaks santoni-fw rusak!"
+sh -n "${ROOTFS_DIR}/usr/sbin/santoni-guardd" || err "Sintaks santoni-guardd rusak!"
 
 mkdir -p "${ROOTFS_DIR}/etc/rc.d"
 ln -sf ../init.d/santoni-fw    "${ROOTFS_DIR}/etc/rc.d/S10santoni-fw"
@@ -1745,7 +1838,8 @@ if [ -n "\${WAN_ZONE}" ]; then
     uci add_list "firewall.\${WAN_ZONE}.network=wan_6"
     uci set "firewall.\${WAN_ZONE}.masq=1"
     uci set "firewall.\${WAN_ZONE}.mtu_fix=1"
-    uci set "firewall.@defaults[0].flow_offloading=1"
+    # Matikan flow_offloading agar TProxy (sing-box/Clash) dan SQM CAKE tidak ter-bypass
+    uci set "firewall.@defaults[0].flow_offloading=0"
     uci commit firewall
 fi
 
@@ -1762,6 +1856,7 @@ opkg flag hold modemmanager >/dev/null 2>&1 || true
 exit 0
 EOF
 chmod 0755 "${ROOTFS_DIR}/etc/uci-defaults/99-santoni-network"
+sh -n "${ROOTFS_DIR}/etc/uci-defaults/99-santoni-network" || err "Sintaks 99-santoni-network rusak!"
 
 # ==============================================================================
 # [7/7] PEMAKETAN 2 FILE FINAL: LK2ND + ANDROID SPARSE NESTED-MBR USERDATA
@@ -1805,10 +1900,7 @@ sudo chown -R 0:0 "${MNT_ROOT}"
 if [ -d "${MNT_ROOT}/usr/lib/ModemManager/connection.d" ]; then
     sudo chmod 0755 "${MNT_ROOT}/usr/lib/ModemManager/connection.d/"* 2>/dev/null || true
 fi
-if [ -e "${MNT_ROOT}/usr/lib/ModemManager/connection.d/10-report-down" ]; then
-    OWNER_PAIR="$(stat -c '%u:%g' "${MNT_ROOT}/usr/lib/ModemManager/connection.d/10-report-down")"
-    [ "${OWNER_PAIR}" = "0:0" ] || err "Ownership 10-report-down salah (${OWNER_PAIR}), wajib 0:0!"
-fi
+
 
 sudo mkdir -p "${MNT_BOOT}"
 sudo mount "/dev/mapper/${LOOP_NAME}p1" "${MNT_BOOT}"
