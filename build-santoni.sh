@@ -300,7 +300,7 @@ fi
 log "[3/7] Mengonfigurasi .config kernel ${ACTUAL_FULL} khusus ${TARGET_BOARD}..."
 
 cd "${KERNEL_DIR}"
-git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/power/supply/qcom-smbchg.c 2>/dev/null || true
+git checkout -- arch/arm64/boot/dts/qcom/ drivers/net/wireless/ath/wcn36xx/ drivers/rpmsg/ drivers/power/supply/qcom-smbchg.c drivers/cpuidle/cpuidle-psci.c 2>/dev/null || true
 
 # MSM8940 tidak memiliki BAM-DMUX; wajib pakai drivers/net/ipa2-lite (CONFIG_QCOM_IPA2_LITE)
 if [ ! -d "drivers/net/ipa2-lite" ] || ! grep -q "^config QCOM_IPA2_LITE$" drivers/net/ipa2-lite/Kconfig 2>/dev/null; then
@@ -401,8 +401,8 @@ ${SC} --enable CONFIG_CPU_IDLE
 ${SC} --enable CONFIG_CPU_IDLE_MULTIPLE_DRIVERS
 ${SC} --enable CONFIG_CPU_IDLE_GOV_MENU
 ${SC} --enable CONFIG_CPU_IDLE_GOV_TEO
-${SC} --disable CONFIG_ARM_PSCI_CPUIDLE
-${SC} --disable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
+${SC} --enable CONFIG_ARM_PSCI_CPUIDLE
+${SC} --enable CONFIG_ARM_PSCI_CPUIDLE_DOMAIN
 ${SC} --disable CONFIG_ARM_QCOM_SPM_CPUIDLE || true
 ${SC} --enable CONFIG_DT_IDLE_STATES
 ${SC} --enable CONFIG_DT_IDLE_GENPD
@@ -667,10 +667,18 @@ for sym in "${req_ym[@]}"; do
     fi
 done
 
-for sym in CONFIG_MODULE_COMPRESS CONFIG_DRM CONFIG_MEDIA_SUPPORT CONFIG_ARM_PSCI_CPUIDLE CONFIG_ARM_PSCI_CPUIDLE_DOMAIN CONFIG_ARM_QCOM_SPM_CPUIDLE CONFIG_QCOM_ICC_BWMON CONFIG_CHARGER_QCOM_SMB2 CONFIG_BATTERY_PMI8994_FG CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
+for sym in CONFIG_MODULE_COMPRESS CONFIG_DRM CONFIG_MEDIA_SUPPORT CONFIG_ARM_QCOM_SPM_CPUIDLE CONFIG_QCOM_ICC_BWMON CONFIG_CHARGER_QCOM_SMB2 CONFIG_BATTERY_PMI8994_FG CONFIG_QCOM_IPA CONFIG_QCOM_BAM_DMUX CONFIG_QCOM_PD_MAPPER; do
     if grep -Eq "^${sym}=(y|m)$" .config; then
         actual="$(grep -E "^${sym}=" .config | head -n1 || true)"
         warn "ASSERT GAGAL (wajib mati): ${sym} -> ${actual}"
+        check_cfg_fail=1
+    fi
+done
+
+for sym in CONFIG_ARM_PSCI_CPUIDLE CONFIG_ARM_PSCI_CPUIDLE_DOMAIN; do
+    if ! grep -Eq "^${sym}=y$" .config; then
+        actual="$(grep -E "^(# )?${sym}" .config | head -n1 || true)"
+        warn "ASSERT GAGAL (wajib =y): ${sym} -> ${actual:-TIDAK ADA}"
         check_cfg_fail=1
     fi
 done
@@ -752,9 +760,31 @@ if "/* santoni-headless-override */" not in src:
         "framebuffer0", "mdss", "mdss_dsi0", "mdss_dsi0_phy",
         "pmi8950_wled", "gpu", "blsp1_i2c3", "camss", "cci",
         "venus", "venus_mem", "pmi8950_flash", "pmi8950_haptics",
-        "sound", "lpass_codec", "wcd_codec", "apr",
+        "sound", "lpass_codec", "wcd_codec", "apr", "pmi8950_fg", "ibb", "lab",
     ]
     candidates = [(f"&{lbl}=disabled", f'&{lbl} {{ status = "disabled"; }};') for lbl in disable_labels]
+    cluster_idle_dts = (
+        "&{/cpus/domain-idle-states} {\n"
+        "\tcluster_gdhs: cluster-gdhs {\n"
+        '\t\tcompatible = "domain-idle-state";\n'
+        "\t\tarm,psci-suspend-param = <0x41000043>;\n"
+        "\t\tentry-latency-us = <240>;\n"
+        "\t\texit-latency-us = <280>;\n"
+        "\t\tmin-residency-us = <806>;\n"
+        "\t};\n\n"
+        "\tcluster_retention: cluster-retention {\n"
+        '\t\tcompatible = "domain-idle-state";\n'
+        "\t\tarm,psci-suspend-param = <0x41000023>;\n"
+        "\t\tentry-latency-us = <700>;\n"
+        "\t\texit-latency-us = <650>;\n"
+        "\t\tmin-residency-us = <1972>;\n"
+        "\t};\n"
+        "};\n\n"
+        "&cluster_pd {\n"
+        "\tdomain-idle-states = <&cluster_gdhs &cluster_retention &cluster_sleep_0>;\n"
+        "};"
+    )
+    candidates.append(("cluster-gdhs+retention=enabled", cluster_idle_dts))
 
     working_dts = src.rstrip() + "\n\n/* santoni-headless-override */\n"
     applied, skipped = [], []
@@ -842,6 +872,84 @@ else:
     )
     open(smd_c, "w").write(s_smd[:m.start()] + repl + s_smd[m.end():])
     print(f"OK: Guard mboxes (-ENOENT) diterapkan -> {smd_c}")
+
+# 5. Patch cpuidle-psci.c (skip cpu0..3 tanpa DT idle state agar cpu4..7 tetap masuk sleep)
+psci_c = "drivers/cpuidle/cpuidle-psci.c"
+if not os.path.exists(psci_c):
+    print(f"ERROR: File tidak ditemukan -> {psci_c}", file=sys.stderr)
+    sys.exit(1)
+
+p_src = open(psci_c).read()
+marker = "has no PSCI idle states, skipping"
+if marker in p_src:
+    print(f"INFO: Patch skip -ENODEV sudah terpasang -> {psci_c}")
+else:
+    pat_probe = re.compile(
+        r"static int psci_cpuidle_probe\(struct faux_device \*fdev\)\n"
+        r"\{\n"
+        r"\tint cpu, ret;\n"
+        r"\tstruct cpuidle_driver \*drv;\n"
+        r"\tstruct cpuidle_device \*dev;\n\n"
+        r"\tfor_each_present_cpu\(cpu\) \{\n"
+        r"\t\tret = psci_idle_init_cpu\(&fdev->dev, cpu\);\n"
+        r"\t\tif \(ret\)\n"
+        r"\t\t\tgoto out_fail;\n"
+        r"\t\}\n\n"
+        r"\tpsci_idle_init_syscore\(\);\n"
+        r"\tpsci_idle_init_cpuhp\(\);\n"
+        r"\treturn 0;\n\n"
+        r"out_fail:\n"
+        r"\twhile \(--cpu >= 0\) \{\n"
+        r"\t\tdev = per_cpu\(cpuidle_devices, cpu\);\n"
+        r"\t\tdrv = cpuidle_get_cpu_driver\(dev\);\n"
+        r"\t\tcpuidle_unregister\(drv\);\n"
+        r"\t\tpsci_cpu_deinit_idle\(cpu\);\n"
+        r"\t\}\n\n"
+        r"\treturn ret;\n"
+        r"\}"
+    )
+    matches = list(pat_probe.finditer(p_src))
+    if len(matches) != 1:
+        print(f"ERROR: anchor psci_cpuidle_probe ketemu {len(matches)}x di {psci_c}", file=sys.stderr)
+        sys.exit(1)
+    new_probe = (
+        "static int psci_cpuidle_probe(struct faux_device *fdev)\n"
+        "{\n"
+        "\tint cpu, ret, registered = 0;\n"
+        "\tstruct cpuidle_driver *drv;\n"
+        "\tstruct cpuidle_device *dev;\n\n"
+        "\tfor_each_present_cpu(cpu) {\n"
+        "\t\tret = psci_idle_init_cpu(&fdev->dev, cpu);\n"
+        "\t\tif (ret == -ENODEV) {\n"
+        '\t\t\tpr_info("cpuidle-psci: CPU %d has no PSCI idle states, skipping\\n", cpu);\n'
+        "\t\t\tcontinue;\n"
+        "\t\t}\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto out_fail;\n"
+        "\t\tregistered++;\n"
+        "\t}\n\n"
+        "\tif (!registered)\n"
+        "\t\treturn -ENODEV;\n\n"
+        '\tpr_info("cpuidle-psci: Registered PSCI cpuidle on %d CPUs\\n", registered);\n'
+        "\tpsci_idle_init_syscore();\n"
+        "\tpsci_idle_init_cpuhp();\n"
+        "\treturn 0;\n\n"
+        "out_fail:\n"
+        "\twhile (--cpu >= 0) {\n"
+        "\t\tdev = per_cpu(cpuidle_devices, cpu);\n"
+        "\t\tif (!dev)\n"
+        "\t\t\tcontinue;\n"
+        "\t\tdrv = cpuidle_get_cpu_driver(dev);\n"
+        "\t\tif (drv)\n"
+        "\t\t\tcpuidle_unregister(drv);\n"
+        "\t\tpsci_cpu_deinit_idle(cpu);\n"
+        "\t}\n\n"
+        "\treturn ret;\n"
+        "}"
+    )
+    m = matches[0]
+    open(psci_c, "w").write(p_src[:m.start()] + new_probe + p_src[m.end():])
+    print(f"OK: Patch skip -ENODEV & null-guard diterapkan -> {psci_c}")
 PYEOF
 
 if ! make -j"${JOBS}" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CC="${GCC_BIN}" Image.gz "${TARGET_DTB_REL}" modules; then
